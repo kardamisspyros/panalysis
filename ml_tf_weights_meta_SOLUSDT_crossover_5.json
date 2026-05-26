@@ -1,0 +1,69 @@
+{
+  "tfs": [
+    "15",
+    "30",
+    "60"
+  ],
+  "lr_weights": {
+    "15": 0.0,
+    "30": 90.24,
+    "60": 9.76
+  },
+  "rf_weights": {
+    "15": 0.0,
+    "30": 79.45,
+    "60": 20.55
+  },
+  "rule_weights": {
+    "r0_60_MACD_Hist": 9.76,
+    "r1_30_MACD": 9.31,
+    "r2_30_DI_Diff": 0.06,
+    "r3_30_MACD_Hist": 77.94,
+    "r4_30_Aroon_Diff": 2.94,
+    "r5_15_RSI": 0.0
+  },
+  "direction_check": {
+    "r0_60_MACD_Hist": {
+      "coef": -0.001846,
+      "alignment": "reverting"
+    },
+    "r1_30_MACD": {
+      "coef": -0.001761,
+      "alignment": "reverting"
+    },
+    "r2_30_DI_Diff": {
+      "coef": 1.1e-05,
+      "alignment": "neutral"
+    },
+    "r3_30_MACD_Hist": {
+      "coef": 0.014741,
+      "alignment": "trend"
+    },
+    "r4_30_Aroon_Diff": {
+      "coef": 0.000555,
+      "alignment": "neutral"
+    },
+    "r5_15_RSI": {
+      "coef": 0.0,
+      "alignment": "neutral"
+    }
+  },
+  "metrics": {
+    "n_signals": 14976,
+    "n_tfs": 3,
+    "raw_candle_mode": true,
+    "mean_return_pct": -0.0021,
+    "pct_positive": 49.33,
+    "n_folds_cv": 5,
+    "n_folds_inner": 5,
+    "ridge_best_alpha": 1000.0,
+    "ridge_cv_r2_mean": -0.0073,
+    "ridge_cv_r2_std": 0.0106,
+    "ridge_cv_mae_mean": 0.2444,
+    "ridge_cv_mae_std": 0.0303,
+    "rf_cv_r2_mean": -0.0416,
+    "rf_cv_r2_std": 0.0487,
+    "rf_cv_mae_mean": 0.2513,
+    "rf_cv_mae_std": 0.0327
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "assets": [
+    {
+      "symbol": "BTCUSDT",
+      "tf": "15",
+      "strategy": "BTC"
+    },
+    {
+      "symbol": "SOLUSDT",
+      "tf": "15",
+      "strategy": "SOL"
+    },
+    {
+      "symbol": "TONUSDT",
+      "tf": "15",
+      "strategy": "Secondary Crypto"
+    },
+    {
+      "symbol": "HYPEUSDT",
+      "tf": "15",
+      "strategy": "SOL"
+    }
+  ]
+}

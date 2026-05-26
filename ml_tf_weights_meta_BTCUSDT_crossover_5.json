@@ -1,0 +1,46 @@
+{
+  "tfs": [
+    "5",
+    "15",
+    "30",
+    "60"
+  ],
+  "lr_weights": {
+    "5": 27.28,
+    "15": 1.03,
+    "30": 44.77,
+    "60": 26.92
+  },
+  "rf_weights": {
+    "5": 33.02,
+    "15": 41.37,
+    "30": 10.16,
+    "60": 15.45
+  },
+  "rule_weights": {
+    "r0_15_MACD_Hist": 1.03,
+    "r1_5_MACD": 8.19,
+    "r2_5_MACD_Hist": 19.09,
+    "r3_60_MACD_Hist": 26.92,
+    "r4_15_RSI": 0.0,
+    "r5_15_CCI": 0.0,
+    "r6_15_SMA_Pct": 0.0,
+    "r7_30_MACD": 44.77
+  },
+  "metrics": {
+    "n_signals": 14990,
+    "n_tfs": 4,
+    "raw_candle_mode": true,
+    "mean_return_pct": 0.0099,
+    "pct_positive": 50.71,
+    "n_folds_cv": 5,
+    "ridge_cv_r2_mean": -0.0079,
+    "ridge_cv_r2_std": 0.0039,
+    "ridge_cv_mae_mean": 0.2423,
+    "ridge_cv_mae_std": 0.0353,
+    "rf_cv_r2_mean": -0.0259,
+    "rf_cv_r2_std": 0.0162,
+    "rf_cv_mae_mean": 0.2467,
+    "rf_cv_mae_std": 0.035
+  }
+}

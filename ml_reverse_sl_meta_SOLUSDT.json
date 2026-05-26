@@ -1,0 +1,143 @@
+{
+  "asset": "SOLUSDT",
+  "tp_pct": 5.0,
+  "threshold": 1,
+  "trigger": 1,
+  "entry_mode": "MTF Sentiment Crossover",
+  "direction_filter": "BULL",
+  "mae_percentile": 80,
+  "safety_margin": 0.15,
+  "optimal_sl_pct": 1.206,
+  "efficient_sl_pct": 0.9,
+  "feature_names": [
+    "MTF_Score",
+    "STF_Score",
+    "MACD_7_14_7",
+    "MACD_Signal_7_14_7",
+    "MACD_Hist_7_14_7",
+    "MACD_Hist_7_14_7_60_Live",
+    "MACD_5_13_3",
+    "MACD_Signal_5_13_3",
+    "MACD_Hist_5_13_3",
+    "MACD_5_13_3_30_Live",
+    "MACD_20_40_10",
+    "MACD_Signal_20_40_10",
+    "MACD_Hist_20_40_10",
+    "MACD_Hist_20_40_10_30_Live",
+    "Aroon_Up_28",
+    "Aroon_Down_28",
+    "Aroon_Diff_28",
+    "Aroon_Diff_28_30_Live",
+    "ATR_14_pct",
+    "price_chg_5",
+    "price_chg_10",
+    "direction"
+  ],
+  "metrics": {
+    "cv_mae_pct": 0.6144,
+    "test_mae_pct": 0.2862,
+    "test_r2": -0.545,
+    "n_rev_trades": 138,
+    "mae_p50": 0.6237,
+    "mae_p80": 1.0486,
+    "mae_p95": 2.1589
+  },
+  "feature_importances": {
+    "MTF_Score": 0.006871,
+    "STF_Score": 0.001259,
+    "MACD_7_14_7": 0.013358,
+    "MACD_Signal_7_14_7": 0.077613,
+    "MACD_Hist_7_14_7": 0.044872,
+    "MACD_Hist_7_14_7_60_Live": 0.034117,
+    "MACD_5_13_3": 0.013336,
+    "MACD_Signal_5_13_3": 0.014586,
+    "MACD_Hist_5_13_3": 0.037398,
+    "MACD_5_13_3_30_Live": 0.124418,
+    "MACD_20_40_10": 0.028393,
+    "MACD_Signal_20_40_10": 0.053936,
+    "MACD_Hist_20_40_10": 0.035122,
+    "MACD_Hist_20_40_10_30_Live": 0.045943,
+    "Aroon_Up_28": 0.024758,
+    "Aroon_Down_28": 0.024073,
+    "Aroon_Diff_28": 0.016856,
+    "Aroon_Diff_28_30_Live": 0.042757,
+    "ATR_14_pct": 0.195364,
+    "price_chg_5": 0.092504,
+    "price_chg_10": 0.072465,
+    "direction": 0.0
+  },
+  "ev_curve": [
+    {
+      "sl": 0.3,
+      "score": -0.049,
+      "win_rate": 16.5,
+      "avg_win_pct": 1.12,
+      "avg_loss_pct": 0.28,
+      "closed_trades": 91,
+      "net_pnl_pct": -4.44
+    },
+    {
+      "sl": 0.4,
+      "score": -0.0406,
+      "win_rate": 18.9,
+      "avg_win_pct": 1.33,
+      "avg_loss_pct": 0.36,
+      "closed_trades": 95,
+      "net_pnl_pct": -3.39
+    },
+    {
+      "sl": 0.5,
+      "score": 0.0424,
+      "win_rate": 23.2,
+      "avg_win_pct": 1.54,
+      "avg_loss_pct": 0.41,
+      "closed_trades": 99,
+      "net_pnl_pct": 3.81
+    },
+    {
+      "sl": 0.6,
+      "score": 0.0288,
+      "win_rate": 26.0,
+      "avg_win_pct": 1.42,
+      "avg_loss_pct": 0.46,
+      "closed_trades": 104,
+      "net_pnl_pct": 2.73
+    },
+    {
+      "sl": 0.7,
+      "score": 0.1001,
+      "win_rate": 28.1,
+      "avg_win_pct": 1.61,
+      "avg_loss_pct": 0.49,
+      "closed_trades": 114,
+      "net_pnl_pct": 11.81
+    },
+    {
+      "sl": 0.8,
+      "score": 0.0811,
+      "win_rate": 28.9,
+      "avg_win_pct": 1.56,
+      "avg_loss_pct": 0.52,
+      "closed_trades": 121,
+      "net_pnl_pct": 10.11
+    },
+    {
+      "sl": 0.9,
+      "score": 0.2303,
+      "win_rate": 34.9,
+      "avg_win_pct": 1.63,
+      "avg_loss_pct": 0.52,
+      "closed_trades": 126,
+      "net_pnl_pct": 29.24
+    },
+    {
+      "sl": 1.0,
+      "score": 0.2043,
+      "win_rate": 34.6,
+      "avg_win_pct": 1.63,
+      "avg_loss_pct": 0.55,
+      "closed_trades": 127,
+      "net_pnl_pct": 25.83
+    }
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "assets": [
+    {
+      "symbol": "AMZN",
+      "tf": "D",
+      "strategy": "Stocks 1"
+    },
+    {
+      "symbol": "GOOGL",
+      "tf": "D",
+      "strategy": "Stocks 1"
+    },
+    {
+      "symbol": "SNDK",
+      "tf": "D",
+      "strategy": "Stocks"
+    },
+    {
+      "symbol": "ALWN.AT",
+      "tf": "D",
+      "strategy": "Stocks 1"
+    },
+    {
+      "symbol": "MTLN.AT",
+      "tf": "D",
+      "strategy": "Stocks 1"
+    },
+    {
+      "symbol": "AMD",
+      "tf": "D",
+      "strategy": "Stocks 1"
+    },
+    {
+      "symbol": "NVDA",
+      "tf": "D",
+      "strategy": "Stocks 1"
+    },
+    {
+      "symbol": "MSFT",
+      "tf": "D",
+      "strategy": "Stocks 1"
+    },
+    {
+      "symbol": "FIG",
+      "tf": "D",
+      "strategy": "Stocks"
+    },
+    {
+      "symbol": "SMCI",
+      "tf": "D",
+      "strategy": "Stocks"
+    }
+  ]
+}

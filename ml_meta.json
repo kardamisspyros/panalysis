@@ -1,0 +1,87 @@
+{
+  "window_size": 1,
+  "sl_pct": 0.008,
+  "tp_pct": 0.019,
+  "threshold": 25,
+  "trigger": 25.0,
+  "entry_mode": "MTF Sentiment Crossover",
+  "conf_threshold": 0.36,
+  "model_type": "RandomForest",
+  "feature_names": [
+    "MTF_Score",
+    "STF_Score",
+    "MACD_12_26_9",
+    "MACD_Signal_12_26_9",
+    "MACD_Hist_12_26_9",
+    "MACD_Hist_12_26_9_15_Live",
+    "MACD_20_40_10",
+    "MACD_Signal_20_40_10",
+    "MACD_Hist_20_40_10",
+    "DI_plus_14",
+    "DI_minus_14",
+    "DI_Diff_14",
+    "ADX_14",
+    "DI_Diff_14_1_Live",
+    "MACD_20_40_10_1_Live",
+    "MACD_7_14_7",
+    "MACD_Signal_7_14_7",
+    "MACD_Hist_7_14_7",
+    "MACD_Hist_7_14_7_60_Live",
+    "MACD_5_13_3",
+    "MACD_Signal_5_13_3",
+    "MACD_Hist_5_13_3",
+    "MACD_5_13_3_30_Live",
+    "ATR_14_pct",
+    "price_chg_5",
+    "price_chg_10",
+    "direction"
+  ],
+  "metrics": {
+    "unified": {
+      "precision": 0.3333,
+      "recall": 0.625,
+      "f1": 0.4348,
+      "roc_auc": 0.3393,
+      "model_type": "RandomForest",
+      "cm": [
+        [
+          4,
+          10
+        ],
+        [
+          3,
+          5
+        ]
+      ]
+    }
+  },
+  "feature_importances": {
+    "MTF_Score": 0.01293,
+    "STF_Score": 0.008388,
+    "MACD_12_26_9": 0.051848,
+    "MACD_Signal_12_26_9": 0.040463,
+    "MACD_Hist_12_26_9": 0.032349,
+    "MACD_Hist_12_26_9_15_Live": 0.034131,
+    "MACD_20_40_10": 0.052982,
+    "MACD_Signal_20_40_10": 0.032628,
+    "MACD_Hist_20_40_10": 0.027113,
+    "DI_plus_14": 0.065995,
+    "DI_minus_14": 0.041976,
+    "DI_Diff_14": 0.049259,
+    "ADX_14": 0.049027,
+    "DI_Diff_14_1_Live": 0.033656,
+    "MACD_20_40_10_1_Live": 0.027481,
+    "MACD_7_14_7": 0.033147,
+    "MACD_Signal_7_14_7": 0.053336,
+    "MACD_Hist_7_14_7": 0.045543,
+    "MACD_Hist_7_14_7_60_Live": 0.037341,
+    "MACD_5_13_3": 0.026102,
+    "MACD_Signal_5_13_3": 0.033212,
+    "MACD_Hist_5_13_3": 0.036734,
+    "MACD_5_13_3_30_Live": 0.049249,
+    "ATR_14_pct": 0.054042,
+    "price_chg_5": 0.039739,
+    "price_chg_10": 0.030874,
+    "direction": 0.000454
+  }
+}

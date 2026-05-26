@@ -1,0 +1,24 @@
+import streamlit as st
+from data_bridge import BybitBridge
+import plotly.graph_objects as go
+
+st.set_page_config(page_title="QuantBuilder UI", layout="wide")
+
+st.title("📈 No-Code Trading Bridge")
+
+# Sidebar for controls
+symbol = st.sidebar.text_input("Asset Symbol", value="BTCUSDT")
+timeframe = st.sidebar.selectbox("Timeframe", ["1", "5", "15", "60", "D"])
+
+bridge = BybitBridge()
+data = bridge.get_prices(symbol=symbol, interval=timeframe)
+
+# Display the data
+st.subheader(f"Live Data for {symbol}")
+st.dataframe(data.tail(10))
+
+# Quick Visualization
+fig = go.Figure(data=[go.Candlestick(x=data['Time'],
+                open=data['Open'], high=data['High'],
+                low=data['Low'], close=data['Close'])])
+st.plotly_chart(fig, use_container_width=True)

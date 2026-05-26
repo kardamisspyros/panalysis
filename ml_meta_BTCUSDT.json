@@ -1,0 +1,77 @@
+{
+  "window_size": 1,
+  "sl_pct": 0.006999999999999999,
+  "tp_pct": 0.005,
+  "threshold": 25,
+  "trigger": 25.0,
+  "entry_mode": "MTF Sentiment Crossover",
+  "conf_threshold": 0.3,
+  "model_type": "XGBoost",
+  "feature_names": [
+    "MTF_Score",
+    "STF_Score",
+    "MACD_12_26_9",
+    "MACD_Signal_12_26_9",
+    "MACD_Hist_12_26_9",
+    "MACD_Hist_12_26_9_15_Live",
+    "MACD_20_40_10",
+    "MACD_Signal_20_40_10",
+    "MACD_Hist_20_40_10",
+    "MACD_20_40_10_1_Live",
+    "MACD_7_14_7",
+    "MACD_Signal_7_14_7",
+    "MACD_Hist_7_14_7",
+    "MACD_Hist_7_14_7_60_Live",
+    "MACD_5_13_3",
+    "MACD_Signal_5_13_3",
+    "MACD_Hist_5_13_3",
+    "MACD_5_13_3_30_Live",
+    "ATR_14_pct",
+    "price_chg_5",
+    "price_chg_10",
+    "direction"
+  ],
+  "metrics": {
+    "unified": {
+      "precision": 0.5714,
+      "recall": 0.7273,
+      "f1": 0.64,
+      "roc_auc": 0.4286,
+      "model_type": "XGBoost",
+      "cm": [
+        [
+          1,
+          6
+        ],
+        [
+          3,
+          8
+        ]
+      ]
+    }
+  },
+  "feature_importances": {
+    "MTF_Score": 0.0,
+    "STF_Score": 0.078686,
+    "MACD_12_26_9": 0.039513,
+    "MACD_Signal_12_26_9": 0.096621,
+    "MACD_Hist_12_26_9": 0.064113,
+    "MACD_Hist_12_26_9_15_Live": 0.074047,
+    "MACD_20_40_10": 0.059242,
+    "MACD_Signal_20_40_10": 0.039838,
+    "MACD_Hist_20_40_10": 0.01333,
+    "MACD_20_40_10_1_Live": 0.070305,
+    "MACD_7_14_7": 0.035173,
+    "MACD_Signal_7_14_7": 0.035891,
+    "MACD_Hist_7_14_7": 0.032098,
+    "MACD_Hist_7_14_7_60_Live": 0.058334,
+    "MACD_5_13_3": 0.047701,
+    "MACD_Signal_5_13_3": 0.022575,
+    "MACD_Hist_5_13_3": 0.045001,
+    "MACD_5_13_3_30_Live": 0.035202,
+    "ATR_14_pct": 0.043363,
+    "price_chg_5": 0.067488,
+    "price_chg_10": 0.041479,
+    "direction": 0.0
+  }
+}

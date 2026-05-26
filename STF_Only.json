@@ -1,0 +1,61 @@
+{
+  "meta": {
+    "threshold_tf1": "30",
+    "threshold_tf2": "30",
+    "trigger_tf1": "0",
+    "trigger_tf2": "0",
+    "stf_filter_op": ">",
+    "stf_filter_val": "0",
+    "entry_mode": "STF Only",
+    "chart_tf1": "5",
+    "chart_tf2": "15"
+  },
+  "rules": [
+    {
+      "active": 1,
+      "tf": "5",
+      "ind": "RSI",
+      "params": "14",
+      "op": ">",
+      "val": "50",
+      "logic": "AND",
+      "sync": 0,
+      "locked": 0,
+      "live": 1,
+      "scope": "STF",
+      "gate": 0,
+      "gate_tf": "5"
+    },
+    {
+      "active": 1,
+      "tf": "5",
+      "ind": "MACD_Hist",
+      "params": "12,26,9",
+      "op": ">",
+      "val": "0",
+      "logic": "AND",
+      "sync": 0,
+      "locked": 0,
+      "live": 1,
+      "scope": "STF",
+      "gate": 0,
+      "gate_tf": "5"
+    },
+    {
+      "active": 1,
+      "tf": "15",
+      "ind": "RSI",
+      "params": "14",
+      "op": ">",
+      "val": "50",
+      "logic": "AND",
+      "sync": 0,
+      "locked": 0,
+      "live": 1,
+      "scope": "STF",
+      "gate": 0,
+      "gate_tf": "5"
+    }
+  ],
+  "mtf_behavior": []
+}

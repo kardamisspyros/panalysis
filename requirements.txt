@@ -1,0 +1,12 @@
+pybit
+pandas
+numpy
+streamlit
+plotly
+python-dotenv
+yfinance
+requests
+customtkinter
+matplotlib
+scikit-learn
+joblib
