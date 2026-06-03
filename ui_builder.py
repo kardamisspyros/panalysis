@@ -3403,6 +3403,14 @@ class UIBuilderMixin:
                 self._pnf_hide_loading()
                 self._pnf_draw(result, df, symbol, interval,
                                reversal, source, ind_name, params)
+                # Provider cap notice: yfinance limits intraday history (1h ≈ 730d),
+                # so a stock can return fewer bars than requested. Crypto with a
+                # short listing history triggers the same honest warning.
+                if len(df) < limit:
+                    self._pnf_wcfg(self._pnf_status_lbl,
+                        text=(f"⚠️ {len(df)} μπάρες φορτώθηκαν — ζητήθηκαν {limit} "
+                              f"(όριο provider για {interval})"),
+                        text_color=_T3)
             self.after(0, _done)
 
         except Exception as exc:

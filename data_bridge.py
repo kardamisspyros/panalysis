@@ -15,7 +15,6 @@ import os
 import logging
 import threading
 import pandas as pd
-import yfinance as yf
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from pybit.unified_trading import HTTP
@@ -83,7 +82,8 @@ class BybitBridge:
             current_start = start_date
             while remaining > 0:
                 batch = min(remaining, 1000)
-                df = self.get_prices(symbol, interval, batch, current_start)
+                df = self.get_prices(symbol, interval, batch, current_start,
+                                     _allow_yf_fallback=False)
                 if df.empty:
                     break
                 all_dfs.append(df)
@@ -95,7 +95,8 @@ class BybitBridge:
                 current_start = next_dt.strftime("%Y-%m-%d %H:%M")
         else:
             # No start_date: fetch newest 1000, then walk backwards for more
-            df = self.get_prices(symbol, interval, 1000, None)
+            df = self.get_prices(symbol, interval, 1000, None,
+                                 _allow_yf_fallback=False)
             if df.empty:
                 return pd.DataFrame()
             all_dfs.append(df)
@@ -104,7 +105,8 @@ class BybitBridge:
                 batch = min(remaining, 1000)
                 end_dt = df["Time"].iloc[0] - timedelta(minutes=tf_minutes)
                 end_str = end_dt.strftime("%Y-%m-%d %H:%M")
-                df = self.get_prices(symbol, interval, batch, end_date=end_str)
+                df = self.get_prices(symbol, interval, batch, end_date=end_str,
+                                     _allow_yf_fallback=False)
                 if df.empty:
                     break
                 all_dfs.insert(0, df)
@@ -118,16 +120,26 @@ class BybitBridge:
         return result.drop_duplicates("Time").sort_values("Time").reset_index(drop=True)
 
     def get_prices(self, symbol="BTCUSDT", interval="60", limit=200,
-                   start_date=None, end_date=None):
+                   start_date=None, end_date=None, _allow_yf_fallback=True):
         """
         Fetches OHLCV data.
         Supports 'start_date' (YYYY-MM-DD or YYYY-MM-DD HH:MM) for historical time travel.
         Supports 'end_date' for backward pagination (fetches candles ending at that time).
         Tries Bybit first; if it fails, uses yfinance.
         Automatically paginates when limit > 1000 (Bybit API cap per call).
+
+        _allow_yf_fallback : internal flag. _paginate_bybit sets it False so its
+        recursive calls stay Bybit-only — otherwise a stock would yfinance-fallback
+        on every page and the dedup would collapse the result back to ~1000 bars.
         """
         if limit > 1000:
-            return self._paginate_bybit(symbol, interval, limit, start_date)
+            paged = self._paginate_bybit(symbol, interval, limit, start_date)
+            if not paged.empty:
+                return paged
+            # Bybit pagination returned nothing → non-Bybit symbol (stock/ETF).
+            # The symbol is now blacklisted, so the Bybit attempt below is skipped
+            # and the yfinance branch's .tail(limit) returns the whole available
+            # window (e.g. ~3.5k 1h bars for AMD) instead of a hard-capped 1000.
 
         start_ts = None
         end_ts   = None
@@ -190,6 +202,7 @@ class BybitBridge:
 
                     for col in ['Open', 'High', 'Low', 'Close', 'Volume']:
                         df[col] = df[col].astype(float)
+                    df.dropna(subset=['Open', 'High', 'Low', 'Close'], inplace=True)
 
                     # With start_ts only: Bybit returns ascending → keep as-is.
                     # All other cases (no date, end_date only): Bybit returns newest-first → reverse.
@@ -213,7 +226,11 @@ class BybitBridge:
                     logger.warning("Bybit unavailable for %s [%s]: %s — falling back to yfinance.", symbol, interval, e)
 
         # --- Attempt 2: yfinance (Stocks, ETFs, Indices) ---
+        if not _allow_yf_fallback:
+            # Bybit-only call (from _paginate_bybit): do not fall back to yfinance.
+            return pd.DataFrame()
         try:
+            import yfinance as yf  # lazy: only the stock/ETF fallback needs it
             yf_interval = self._map_interval_yf(interval)
             # yfinance does not support "4h"; fetch 1h and resample instead.
             needs_4h_resample = (yf_interval == "4h")
