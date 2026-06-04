@@ -12,7 +12,7 @@ logger = logging.getLogger("QuantBot.UI")
 
 _STRAT_DIR = Path(__file__).parent
 
-_SYS_PREFIXES = ("ml_", "tpsl_", "signal_history", "scanner_")
+_SYS_PREFIXES = ("ml_", "tpsl_", "signal_history", "scanner_", "pnf_")
 
 def _list_strategies() -> list:
     return sorted(
@@ -147,6 +147,76 @@ class _OptResultsProxy:
 import math as _math
 import time as _time
 
+from matplotlib.ticker import Locator as _Locator
+
+
+class _BoxGridLocator(_Locator):
+    """
+    Y-axis locator for the desktop P&F canvas.
+
+    Places gridlines at (n + 0.5) * box_size so each X/O marker at n * box_size
+    sits centred inside its cell.  Matches Plotly's tick0 = 0.5 * box_size
+    behaviour.  Self-adaptive: never returns more than ~40 visible ticks,
+    replacing the separate _pnf_on_ylim_changed swap logic.
+    """
+    _STEPS = (1, 2, 5, 10, 25, 50, 100, 250, 500)
+
+    def __init__(self, box_size: float) -> None:
+        super().__init__()
+        self._bs = box_size
+
+    def __call__(self) -> list:
+        bs = self._bs
+        if bs <= 0 or self.axis is None:
+            return []
+        vmin, vmax = self.axis.get_view_interval()
+        n_vis = (vmax - vmin) / bs
+        mult = self._STEPS[-1]
+        for m in self._STEPS:
+            if n_vis / m <= 40:
+                mult = m
+                break
+        step = bs * mult
+        half = bs * 0.5
+        n_lo = _math.floor((vmin - half) / step) - 1
+        n_hi = _math.ceil((vmax - half) / step) + 1
+        return [n * step + half for n in range(n_lo, n_hi + 1)]
+
+
+class _BoxCenterLocator(_Locator):
+    """
+    Y-axis tick locator for box-price labels.
+
+    Places major ticks at exact box prices: n × box_size (multiples of box_size
+    anchored at price 0).  These coincide with X/O marker positions so the label
+    '95000' appears exactly where the 95000 marker sits — not shifted to a cell
+    boundary like _BoxGridLocator.
+
+    _BoxGridLocator continues to serve as the minor-tick locator, drawing the
+    cell-boundary gridlines between markers without emitting labels.
+    """
+    _STEPS = (1, 2, 5, 10, 25, 50, 100, 250, 500)
+
+    def __init__(self, box_size: float) -> None:
+        super().__init__()
+        self._bs = box_size
+
+    def __call__(self) -> list:
+        bs = self._bs
+        if bs <= 0 or self.axis is None:
+            return []
+        vmin, vmax = self.axis.get_view_interval()
+        n_vis = (vmax - vmin) / bs
+        mult  = self._STEPS[-1]
+        for m in self._STEPS:
+            if n_vis / m <= 40:
+                mult = m
+                break
+        step = bs * mult
+        n_lo = _math.floor(vmin / step) - 1
+        n_hi = _math.ceil(vmax  / step) + 1
+        return [n * step for n in range(n_lo, n_hi + 1)]
+
 
 class _PnFController:
     """
@@ -177,6 +247,7 @@ class _PnFController:
         self._state           = "idle"
         self._trendlines      = []    # [(x0,y0,x1,y1,mode) …] in data coordinates
         self._line_artists    = []    # Line2D artists, parallel to _trendlines
+        self._line_labels     = []    # Text artists (angle °), parallel to _trendlines
         self._selected_idx    = None  # int index of selected trendline, or None
         self._pending         = None  # (x0,y0) start of the line being drawn
         # ── Blit-based live preview ───────────────────────────────────────────
@@ -184,6 +255,7 @@ class _PnFController:
         # only the animated preview artist — zero full chart rerenders per drag.
         self._bg_snap    = None   # renderer snapshot; None = stale
         self._prev_tl    = None   # animated Line2D — trendline drag preview
+        self._prev_angle = None   # animated Text — live degree readout while drawing
         self._prev_hclh  = None   # animated Line2D — hcount horizontal segment
         self._prev_hclv  = None   # animated Line2D — hcount vertical segment
         self._prev_hcsc  = None   # animated PathCollection — hcount target marker
@@ -192,6 +264,8 @@ class _PnFController:
         self._press_x    = self._press_y = 0
         self._xlim0      = self._ylim0 = None
         self._last_pan_t = 0.0   # perf_counter timestamp of last pan/scale redraw
+        self._blit_mgr   = None  # PnFBlitManager — LOD culling during pan/scroll
+        self._scroll_restore_id = None   # pending after() ID for scroll LOD restore
         self._cids       = []
         self._bind()
 
@@ -227,14 +301,30 @@ class _PnFController:
     def set_box_size(self, box_size: float):
         self._box_size = max(box_size, 1e-10)
 
+    def set_blit_manager(self, mgr: "object") -> None:
+        """Register a PnFBlitManager for LOD culling and background recapture."""
+        self._blit_mgr = mgr
+
     def _snap_coords(self, x: float, y: float) -> "tuple[float, float]":
         """Snap (x, y) to the nearest box-center: integer column, nearest box level."""
         return round(x), round(y / self._box_size) * self._box_size
+
+    def _make_angle_label(self, ax1, x0, y0, x1, y1, color):
+        """Create a persistent angle (°) Text label anchored at the line's
+        right-hand endpoint. Returns the Text artist."""
+        deg = self._line_angle_deg(x0, y0, x1, y1)
+        ax_, ay_ = (x1, y1) if x1 >= x0 else (x0, y0)
+        return ax1.text(
+            ax_, ay_, f"{deg:+.1f}°", color=color, fontsize=8, fontweight="bold",
+            ha="left", va="bottom", zorder=6,
+            bbox=dict(boxstyle="round,pad=0.15", fc="white", ec=color,
+                      lw=0.5, alpha=0.8))
 
     def redraw_trendlines(self, ax1):
         """Re-paint all saved trendlines and horizontal counts onto a freshly-cleared ax1."""
         self._selected_idx = None   # selection is lost after fig.clf()
         self._line_artists = []
+        self._line_labels  = []
         for entry in self._trendlines:
             x0, y0, x1, y1 = entry[:4]
             mode = entry[4] if len(entry) > 4 else "free"
@@ -244,6 +334,8 @@ class _PnFController:
                              color=color, linewidth=1.5, linestyle=ls,
                              zorder=5, picker=5)
             self._line_artists.append(line)
+            self._line_labels.append(
+                self._make_angle_label(ax1, x0, y0, x1, y1, color))
         self._h_count_artists = []
         for hc in self._h_counts:
             arts = self._draw_h_count(ax1, *hc)
@@ -252,6 +344,7 @@ class _PnFController:
     def clear_trendlines(self):
         self._trendlines.clear()
         self._line_artists.clear()
+        self._line_labels.clear()
         self._selected_idx = None
         self._h_counts.clear()
         self._h_count_artists.clear()
@@ -319,6 +412,26 @@ class _PnFController:
         ax1.set_xlim([xc + (xl - xc) * factor, xc + (xr - xc) * factor])
         ax1.set_ylim([yc + (yb - yc) * factor, yc + (yt - yc) * factor])
         self._bg_snap = None        # viewport changed; stale any cached snapshot
+        # LOD: hide grid for this scroll tick, restore after 200 ms of inactivity
+        if self._blit_mgr is not None:
+            self._blit_mgr.hide_annotations()
+            if self._scroll_restore_id is not None:
+                try:
+                    self.canvas.get_tk_widget().after_cancel(self._scroll_restore_id)
+                except Exception:
+                    pass
+            def _scroll_restore():
+                self._scroll_restore_id = None
+                if self._blit_mgr is not None:
+                    self._blit_mgr.show_annotations()
+                    self.canvas.draw_idle()
+                    try:
+                        self.canvas.get_tk_widget().after(
+                            120, self._blit_mgr.capture_background)
+                    except Exception:
+                        pass
+            self._scroll_restore_id = self.canvas.get_tk_widget().after(
+                200, _scroll_restore)
         self.canvas.draw_idle()
 
     def _on_press(self, event):
@@ -375,6 +488,11 @@ class _PnFController:
                 self._prev_tl, = ax1.plot(
                     [x, x], [y, y], color=color, linewidth=1.2,
                     linestyle=":", alpha=0.75, zorder=5, animated=True)
+                self._prev_angle = ax1.text(
+                    x, y, "", color=color, fontsize=9, fontweight="bold",
+                    ha="left", va="bottom", zorder=6, animated=True,
+                    bbox=dict(boxstyle="round,pad=0.2", fc="white",
+                              ec=color, lw=0.6, alpha=0.85))
             return
 
         if self._is_split_zone(event):
@@ -407,6 +525,9 @@ class _PnFController:
             self._press_y = event.y
             self._xlim0   = list(ax1.get_xlim())
             self._ylim0   = list(ax1.get_ylim())
+            # LOD: suppress expensive Y-grid during continuous pan frames
+            if self._blit_mgr is not None:
+                self._blit_mgr.hide_annotations()
 
     def _on_release(self, event):
         ax1 = self.get_ax1()
@@ -428,6 +549,8 @@ class _PnFController:
                                  zorder=5, picker=5)
                 self._trendlines.append((x0, y0, x1, y1, mode))
                 self._line_artists.append(line)
+                self._line_labels.append(
+                    self._make_angle_label(ax1, x0, y0, x1, y1, color))
             needs_redraw = True             # always redraw to erase blit preview
 
         elif self._state == "hcount" and self._pending and ax1:
@@ -453,6 +576,17 @@ class _PnFController:
         if needs_redraw:
             self._bg_snap = None            # snapshot is now stale
             self.canvas.draw_idle()         # single full redraw to commit the result
+
+        # LOD restore + background recapture after pan ends
+        if self._blit_mgr is not None and self._state == "pan":
+            self._blit_mgr.show_annotations()
+            # Recapture background 120 ms after release so the final draw_idle
+            # completes and the canvas geometry is stable before we snapshot.
+            try:
+                self.canvas.get_tk_widget().after(
+                    120, self._blit_mgr.capture_background)
+            except Exception:
+                pass
 
         self._state   = "idle"
         self._pending = None
@@ -520,7 +654,11 @@ class _PnFController:
             if self._prev_tl is not None and self._bg_snap is not None:
                 self._prev_tl.set_xdata([x0, x1])
                 self._prev_tl.set_ydata([y0, y1])
-                self._blit_preview(ax1, self._prev_tl)
+                if self._prev_angle is not None:
+                    self._prev_angle.set_position((x1, y1))
+                    self._prev_angle.set_text(
+                        f"{self._line_angle_deg(x0, y0, x1, y1):+.1f}°")
+                self._blit_preview(ax1, self._prev_tl, self._prev_angle)
             return
 
         # ── Horizontal count preview via blit ─────────────────────────────────
@@ -585,7 +723,13 @@ class _PnFController:
             self._line_artists[idx].remove()
         except Exception:
             pass
+        try:
+            self._line_labels[idx].remove()
+        except Exception:
+            pass
         self._line_artists.pop(idx)
+        if idx < len(self._line_labels):
+            self._line_labels.pop(idx)
         self._trendlines.pop(idx)
         if self._selected_idx == idx:
             self._selected_idx = None
@@ -667,9 +811,23 @@ class _PnFController:
         except Exception:
             pass
 
+    def _line_angle_deg(self, x0: float, y0: float, x1: float, y1: float) -> float:
+        """Trendline inclination in degrees, in P&F square-cell space.
+
+        Y is normalised to boxes and X to columns, so the value matches the
+        on-screen angle when cells are square (45° = exactly one box per column).
+        Sign is independent of drag direction: positive = rising to the right,
+        negative = falling to the right.
+        """
+        dx = x1 - x0
+        dy = (y1 - y0) / self._box_size if self._box_size else (y1 - y0)
+        if dx < 0:
+            dx, dy = -dx, -dy
+        return _math.degrees(_math.atan2(dy, dx))
+
     def _remove_preview(self):
         """Remove all animated preview artists from the axes."""
-        for attr in ("_prev_tl", "_prev_hclh", "_prev_hclv", "_prev_hcsc"):
+        for attr in ("_prev_tl", "_prev_angle", "_prev_hclh", "_prev_hclv", "_prev_hcsc"):
             art = getattr(self, attr, None)
             if art is not None:
                 try:
@@ -942,7 +1100,7 @@ class UIBuilderMixin:
                      text_color=_T3).pack()
 
         _MORE = ["🔬 Strategy BT", "📋 Signal History",
-                 "📒 Live Trades", "🔍 Scanner"]
+                 "📒 Live Trades", "🔍 Scanner", "📊 Market Breadth"]
         self._more_var = ctk.StringVar(value="More  ▾")
         self._more_menu = ctk.CTkOptionMenu(
             self.sidebar,
@@ -1099,8 +1257,12 @@ class UIBuilderMixin:
 
     def _nav_to_more(self, tab_key):
         """Navigate to a secondary tab from the dropdown and reset dropdown label."""
-        self._nav_to(tab_key)
         self._more_var.set("More  ▾")
+        if tab_key == "📊 Market Breadth":
+            from breadth_ui import open_breadth_window
+            open_breadth_window(self)
+        else:
+            self._nav_to(tab_key)
 
     # ── Tab: Live Dashboard ────────────────────────────────────────────────────
     def _build_dashboard_tab(self):
@@ -3105,6 +3267,25 @@ class UIBuilderMixin:
             corner_radius=5, command=self._pnf_run)
         self._pnf_run_btn.pack(side="left", padx=(0, 8), pady=9)
 
+        # ── Saved analyses (per Asset + Timeframe) ───────────────────────────
+        self._pnf_save_btn = ctk.CTkButton(
+            tb, text="💾 Save", width=72,
+            fg_color=_BG3, hover_color=_BG2, text_color=_T1,
+            corner_radius=5, command=self._pnf_save_analysis)
+        self._pnf_save_btn.pack(side="left", padx=(0, 4), pady=9)
+
+        self._pnf_saved_var = ctk.StringVar(value="(no saved)")
+        self._pnf_saved_menu = ctk.CTkOptionMenu(
+            tb, variable=self._pnf_saved_var, values=["(no saved)"],
+            width=150, **_om(), command=self._pnf_on_saved_selected)
+        self._pnf_saved_menu.pack(side="left", padx=(0, 4))
+
+        self._pnf_del_btn = ctk.CTkButton(
+            tb, text="🗑", width=34,
+            fg_color=_BG3, hover_color=_RED, text_color=_T1,
+            corner_radius=5, command=self._pnf_delete_analysis)
+        self._pnf_del_btn.pack(side="left", padx=(0, 8), pady=9)
+
         self._pnf_live_sw = ctk.CTkSwitch(
             tb, text="Live", command=self._pnf_live_toggle,
             button_color=_GRN, button_hover_color=_GRN2,
@@ -3156,9 +3337,66 @@ class UIBuilderMixin:
         ctk.CTkEntry(sr, textvariable=self.pnf_limit_var,
                      width=58, **_en()).pack(side="left", padx=(0, 10))
 
-        # ── 2. KPI bar removed ─────────────────────────────────────────────────
+        _slbl("Viewport:")
+        self.pnf_viewport_var = ctk.StringVar(value="40")
+        ctk.CTkEntry(sr, textvariable=self.pnf_viewport_var,
+                     width=52, **_en()).pack(side="left", padx=(0, 10))
 
-        # ── 3. Matplotlib canvas ────────────────────────────────────────────
+        # ── 1c. Pattern dropdown button (added to settings row sr) + popup ───
+        from pnf_chart import PATTERN_GROUPS as _PNF_PG
+
+        ctk.CTkLabel(sr, text="Patterns:", font=("Arial", 10),
+                     text_color=_T2).pack(side="left", padx=(10, 2))
+        self._pnf_pat_btn = ctk.CTkButton(
+            sr, text="No patterns  ▼", width=168,
+            fg_color=_BG3, hover_color="#d5d5d5", text_color=_T2,
+            font=("Arial", 10), corner_radius=4,
+            command=self._pnf_toggle_pattern_dropdown,
+        )
+        self._pnf_pat_btn.pack(side="left", padx=(0, 10))
+
+        # Popup frame — hidden until button is clicked; placed over the canvas
+        self._pnf_pat_popup = ctk.CTkFrame(
+            tab, fg_color=_BG2, corner_radius=6,
+            border_width=1, border_color=_BG3)
+        self._pnf_pat_popup_visible = False
+
+        _pcb = ctk.CTkFrame(self._pnf_pat_popup, fg_color="transparent")
+        _pcb.pack(padx=10, pady=(8, 4))
+
+        self._pnf_pattern_vars = []
+        for _idx, _grp in enumerate(_PNF_PG):
+            _var = ctk.IntVar(value=0)          # all OFF by default
+            self._pnf_pattern_vars.append(_var)
+            _short = _grp.split("(")[0].strip().rstrip(" /")
+            ctk.CTkCheckBox(
+                _pcb, text=_short, variable=_var,
+                font=("Arial", 9), text_color=_T2,
+                checkmark_color=_T1, fg_color=_BG3,
+                hover_color="#d5d5d5", border_color=_BG3, width=20,
+                command=self._pnf_pattern_changed,
+            ).grid(row=_idx, column=0, sticky="w", padx=(0, 4), pady=2)
+
+        def _pat_all():
+            for _v in self._pnf_pattern_vars: _v.set(1)
+            self._pnf_pattern_changed()
+
+        def _pat_none():
+            for _v in self._pnf_pattern_vars: _v.set(0)
+            self._pnf_pattern_changed()
+
+        _pqf = ctk.CTkFrame(self._pnf_pat_popup, fg_color="transparent")
+        _pqf.pack(padx=10, pady=(0, 8))
+        ctk.CTkButton(_pqf, text="✓ All", width=60,
+                      fg_color=_BG3, hover_color="#d5d5d5", text_color=_T2,
+                      font=("Arial", 9), corner_radius=4,
+                      command=_pat_all).pack(side="left", padx=(0, 4))
+        ctk.CTkButton(_pqf, text="✗ None", width=60,
+                      fg_color=_BG3, hover_color="#d5d5d5", text_color=_T2,
+                      font=("Arial", 9), corner_radius=4,
+                      command=_pat_none).pack(side="left")
+
+        # ── 2. Matplotlib canvas ────────────────────────────────────────────
         self.fig_pnf = plt.figure(figsize=(12, 8))
         self.fig_pnf.patch.set_facecolor("white")
         self.ax_pnf  = self.fig_pnf.add_subplot(1, 1, 1)
@@ -3200,10 +3438,34 @@ class UIBuilderMixin:
         self._pnf_pre_fs_geometry  = None   # geometry snapshot before fullscreen
         self._pnf_live_after       = None   # pending after() ID for live poll loop
         self._pnf_live_fetching    = False  # guard: suppress overlapping live fetches
+        self._pnf_hist_scat_bull   = None   # locked historical X scatter
+        self._pnf_hist_scat_bear   = None   # locked historical O scatter
         self._pnf_live_scat_bull   = None   # faded X scatter for active (unconfirmed) column
         self._pnf_live_scat_bear   = None   # faded O scatter for active (unconfirmed) column
         self._pnf_active_col_num   = -1     # active col index — changes on reversal
+        self._pnf_last_patterns    : set   = set()  # (col_num, label) baseline for live alerts
+        self._pnf_last_alert_cfg   : tuple = ()     # config key — cleared on instrument change
+        self._pnf_blit_mgr         = None  # PnFBlitManager — fast live-tick blit path
+        # _pnf_pattern_vars, _pnf_pat_btn, _pnf_pat_popup are built
+        # during widget creation earlier in this function — do not reset here.
+        self._pnf_pat_scat_bull    = None  # triangle-up scatter for bull pattern signals
+        self._pnf_pat_scat_bear    = None  # triangle-down scatter for bear pattern signals
+        self._pnf_rev_line         = None  # reversal-price line on the active column
+        self._pnf_rev_label        = None  # reversal-price text label
+        self._pnf_nextbox_line     = None  # next-box price line on the active column
+        self._pnf_nextbox_label    = None  # next-box price text label
+        self._pnf_timestamps       = []    # epoch-ms per column (col↔time anchoring)
+        self._pnf_pending_restore  = None  # saved-analysis payload awaiting a render
+        self._pnf_saved_map        = {}    # dropdown label → timeframe (saved list)
+        self._pnf_draw_cache       = {}    # (sym,tf) → {trendlines, h_counts} time-anchored
+        self._pnf_draw_ctx         = None  # (sym,tf) the controller's drawings belong to
         self.bind("<F11>", lambda _e: self._pnf_toggle_fullscreen())
+
+        # Refresh the saved-analyses dropdown whenever the Symbol changes, and
+        # populate it once now for the default symbol.
+        self.pnf_symbol_var.trace_add(
+            "write", lambda *_a: self._pnf_refresh_saved_list())
+        self._pnf_refresh_saved_list()
 
     def _pnf_toggle_fullscreen(self) -> None:
         top = self.winfo_toplevel()
@@ -3240,6 +3502,34 @@ class UIBuilderMixin:
         if self._pnf_df_cache is not None:
             self._pnf_rerender()
 
+    def _pnf_toggle_pattern_dropdown(self) -> None:
+        """Show or hide the pattern selector popup below the Patterns button."""
+        if self._pnf_pat_popup_visible:
+            self._pnf_pat_popup.place_forget()
+            self._pnf_pat_popup_visible = False
+            return
+        btn    = self._pnf_pat_btn
+        master = self._pnf_master
+        x = btn.winfo_rootx() - master.winfo_rootx()
+        y = btn.winfo_rooty() - master.winfo_rooty() + btn.winfo_height() + 2
+        self._pnf_pat_popup.place(x=x, y=y)
+        self._pnf_pat_popup.lift()
+        self._pnf_pat_popup_visible = True
+
+    def _pnf_pattern_changed(self) -> None:
+        """Update the dropdown button label and re-render when a pattern checkbox changes."""
+        n     = sum(v.get() for v in self._pnf_pattern_vars)
+        total = len(self._pnf_pattern_vars)
+        if n == 0:
+            label = "No patterns  ▼"
+        elif n == total:
+            label = "All patterns  ▼"
+        else:
+            label = f"{n} of {total} patterns  ▼"
+        if self._pnf_pat_btn is not None:
+            self._pnf_pat_btn.configure(text=label)
+        self._pnf_on_visual_change()
+
     def _pnf_on_split_change(self, ratio: float, final: bool) -> None:
         """Called by _PnFController when the user drags the panel divider."""
         self._pnf_split = max(0.20, min(0.80, ratio))
@@ -3247,6 +3537,345 @@ class UIBuilderMixin:
             self._pnf_on_visual_change()
         else:
             self._pnf_reposition_axes()
+
+    # ── Saved analyses (per Asset + Timeframe) ─────────────────────────────────
+
+    @staticmethod
+    def _pnf_ts_ms(t) -> "int | None":
+        """Convert a pandas Timestamp / datetime to epoch milliseconds."""
+        try:
+            import pandas as _pd
+            return int(_pd.Timestamp(t).value // 1_000_000)
+        except Exception:
+            return None
+
+    def _pnf_col_to_time(self, x: float) -> float:
+        """Map a (possibly fractional) column index → epoch-ms via interpolation.
+
+        Falls back to the raw column value when no per-column timestamps are
+        available (degrades to column-index anchoring).
+        """
+        ts = self._pnf_timestamps
+        n = len(ts)
+        if n == 0:
+            return float(x)
+        if n == 1:
+            return float(ts[0])
+        if x <= 0:
+            step = ts[1] - ts[0]
+            return float(ts[0] + x * step)               # extrapolate left
+        if x >= n - 1:
+            step = ts[-1] - ts[-2]
+            return float(ts[-1] + (x - (n - 1)) * step)  # extrapolate right
+        i = int(x)
+        frac = x - i
+        return float(ts[i] + frac * (ts[i + 1] - ts[i]))
+
+    def _pnf_time_to_col(self, t: float) -> float:
+        """Inverse of _pnf_col_to_time: epoch-ms → fractional column index."""
+        ts = self._pnf_timestamps
+        n = len(ts)
+        if n == 0:
+            return float(t)
+        if n == 1:
+            return 0.0
+        if t <= ts[0]:
+            step = ts[1] - ts[0]
+            return float((t - ts[0]) / step) if step else 0.0   # may be negative
+        if t >= ts[-1]:
+            step = ts[-1] - ts[-2]
+            return float((n - 1) + (t - ts[-1]) / step) if step else float(n - 1)
+        import bisect
+        j = bisect.bisect_right(ts, t)
+        i = j - 1
+        span = ts[i + 1] - ts[i]
+        frac = (t - ts[i]) / span if span else 0.0
+        return float(i + frac)
+
+    def _pnf_refresh_saved_list(self) -> None:
+        """Repopulate the 'Saved' dropdown with the current symbol's timeframes."""
+        if not hasattr(self, "_pnf_saved_menu"):
+            return
+        import pnf_store
+        sym = (self.pnf_symbol_var.get() or "").strip().upper()
+        items = pnf_store.list_timeframes(sym)
+        self._pnf_saved_map = {}
+        values = ["Saved ▼"]
+        for tf, saved_at in items:
+            disp = f"{tf}   ·   {saved_at}" if saved_at else str(tf)
+            self._pnf_saved_map[disp] = tf
+            values.append(disp)
+        if len(values) == 1:
+            values = ["(no saved)"]
+        self._pnf_saved_menu.configure(values=values)
+        self._pnf_saved_var.set(values[0])
+
+    def _pnf_on_saved_selected(self, choice: str) -> None:
+        """Load the analysis the user picked from the 'Saved' dropdown."""
+        tf = self._pnf_saved_map.get(choice)
+        # Reset the label back to the placeholder regardless.
+        self._pnf_saved_var.set("Saved ▼" if self._pnf_saved_map else "(no saved)")
+        if tf is not None:
+            self._pnf_load_analysis(tf)
+
+    def _pnf_save_analysis(self) -> None:
+        """Save the current chart state for (symbol, timeframe)."""
+        import pnf_store
+        from datetime import datetime as _dt
+
+        sym = (self.pnf_symbol_var.get() or "").strip().upper()
+        tf  = self.pnf_interval_var.get()
+        if not sym:
+            self._pnf_wcfg(self._pnf_status_lbl,
+                           text="No symbol to save.", text_color=_RED)
+            return
+
+        ctrl   = self._pnf_ctrl
+        anchor = "time" if self._pnf_timestamps else "col"
+
+        trendlines = []
+        for e in ctrl._trendlines:
+            x0, y0, x1, y1 = e[:4]
+            mode = e[4] if len(e) > 4 else "free"
+            trendlines.append([self._pnf_col_to_time(x0), y0,
+                               self._pnf_col_to_time(x1), y1, mode])
+
+        h_counts = []
+        for c in ctrl._h_counts:
+            x0, y0, x1, ty = c[:4]
+            h_counts.append([self._pnf_col_to_time(x0), y0,
+                             self._pnf_col_to_time(x1), ty])
+
+        view = None
+        try:
+            xl, xr = self.ax_pnf.get_xlim()
+            yb, yt = self.ax_pnf.get_ylim()
+            view = {"x0": self._pnf_col_to_time(xl), "x1": self._pnf_col_to_time(xr),
+                    "y0": float(yb), "y1": float(yt)}
+        except Exception:
+            pass
+
+        payload = {
+            "anchor":     anchor,
+            "method":     self.pnf_method_var.get(),
+            "boxval":     self.pnf_boxval_var.get(),
+            "reversal":   self.pnf_reversal_var.get(),
+            "source":     self.pnf_source_var.get(),
+            "ind":        self.pnf_ind_var.get(),
+            "params":     self.pnf_params_var.get(),
+            "limit":      self.pnf_limit_var.get(),
+            "viewport":   self.pnf_viewport_var.get(),
+            "log":        int(self._pnf_log_var.get()),
+            "split":      float(self._pnf_split),
+            "patterns":   [int(v.get()) for v in self._pnf_pattern_vars],
+            "trendlines": trendlines,
+            "h_counts":   h_counts,
+            "view":       view,
+            "saved_at":   _dt.now().strftime("%Y-%m-%d %H:%M"),
+        }
+
+        if pnf_store.get_analysis(sym, tf) is not None:
+            from tkinter import messagebox
+            if not messagebox.askyesno(
+                "Overwrite analysis?",
+                f"Υπάρχει ήδη αποθηκευμένη ανάλυση για {sym} [{tf}].\n"
+                f"Να αντικατασταθεί;"):
+                return
+
+        pnf_store.save_analysis(sym, tf, payload)
+        self._pnf_refresh_saved_list()
+        self._pnf_wcfg(self._pnf_status_lbl,
+                       text=f"💾 Saved {sym} [{tf}]", text_color=_GRN)
+
+    def _pnf_load_analysis(self, tf: str) -> None:
+        """Load a saved analysis: apply config, switch TF, re-render, restore drawings."""
+        import pnf_store
+        sym = (self.pnf_symbol_var.get() or "").strip().upper()
+        a = pnf_store.get_analysis(sym, tf)
+        if not a:
+            self._pnf_wcfg(self._pnf_status_lbl,
+                           text=f"No saved analysis for {sym} [{tf}]", text_color=_RED)
+            return
+
+        # Turn Live off so the restored static view is not immediately overwritten.
+        try:
+            if self._pnf_live_sw.get():
+                self._pnf_live_sw.deselect()
+                self._pnf_live_toggle()
+        except Exception:
+            pass
+
+        # Apply config. Order matters: method/ind handlers reset boxval/params to
+        # their defaults, so call them BEFORE restoring the saved values.
+        self.pnf_interval_var.set(str(tf))
+        method = a.get("method", "atr")
+        self.pnf_method_var.set(method)
+        self._pnf_on_method_change(method)
+        self.pnf_boxval_var.set(str(a.get("boxval", "14")))
+        ind = a.get("ind", "None")
+        self.pnf_ind_var.set(ind)
+        self._pnf_on_ind_change(ind)
+        self.pnf_params_var.set(a.get("params", ""))
+        self.pnf_reversal_var.set(str(a.get("reversal", "3")))
+        self.pnf_source_var.set(a.get("source", "High/Low"))
+        self.pnf_limit_var.set(str(a.get("limit", "1000")))
+        self.pnf_viewport_var.set(str(a.get("viewport", "40")))
+        self._pnf_log_var.set(int(a.get("log", 0)))
+        self._pnf_split = float(a.get("split", self._pnf_split))
+
+        pats = a.get("patterns")
+        if pats and len(pats) == len(self._pnf_pattern_vars):
+            for v, val in zip(self._pnf_pattern_vars, pats):
+                v.set(int(val))
+            self._pnf_pattern_changed_label_only()
+
+        # Queue the drawings + view for restoration once the render completes.
+        self._pnf_pending_restore = {
+            "symbol":     sym,
+            "tf":         str(tf),
+            "anchor":     a.get("anchor", "time"),
+            "trendlines": a.get("trendlines", []),
+            "h_counts":   a.get("h_counts", []),
+            "view":       a.get("view"),
+        }
+        self._pnf_run()
+
+    def _pnf_pattern_changed_label_only(self) -> None:
+        """Update the Patterns button label without triggering a re-render."""
+        n = sum(v.get() for v in self._pnf_pattern_vars)
+        total = len(self._pnf_pattern_vars)
+        if n == 0:
+            label = "No patterns  ▼"
+        elif n == total:
+            label = "All patterns  ▼"
+        else:
+            label = f"{n} of {total} patterns  ▼"
+        if self._pnf_pat_btn is not None:
+            self._pnf_pat_btn.configure(text=label)
+
+    def _pnf_delete_analysis(self) -> None:
+        """Delete the saved analysis for the current (symbol, timeframe)."""
+        import pnf_store
+        from tkinter import messagebox
+        sym = (self.pnf_symbol_var.get() or "").strip().upper()
+        tf  = self.pnf_interval_var.get()
+        if pnf_store.get_analysis(sym, tf) is None:
+            self._pnf_wcfg(self._pnf_status_lbl,
+                           text=f"Nothing saved for {sym} [{tf}].", text_color=_T3)
+            return
+        if not messagebox.askyesno(
+            "Delete analysis?",
+            f"Διαγραφή αποθηκευμένης ανάλυσης για {sym} [{tf}];"):
+            return
+        pnf_store.delete_analysis(sym, tf)
+        self._pnf_refresh_saved_list()
+        self._pnf_wcfg(self._pnf_status_lbl,
+                       text=f"🗑 Deleted {sym} [{tf}]", text_color=_T3)
+
+    def _pnf_apply_pending_restore(self, ax1) -> None:
+        """Apply a queued saved-analysis restore (drawings + view) after a render.
+
+        Converts time-anchored coordinates back to current column indices and
+        installs them on the trendline controller. The caller paints them via
+        redraw_trendlines() and recaptures the blit background.
+        """
+        pend = self._pnf_pending_restore
+        if not pend:
+            return
+        ctrl = self._pnf_ctrl
+        use_time = (pend.get("anchor", "time") == "time") and bool(self._pnf_timestamps)
+        conv = self._pnf_time_to_col if use_time else (lambda v: float(v))
+
+        tl = []
+        for e in pend.get("trendlines", []):
+            try:
+                t0, y0, t1, y1 = e[:4]
+                mode = e[4] if len(e) > 4 else "free"
+                tl.append((conv(t0), float(y0), conv(t1), float(y1), mode))
+            except Exception:
+                continue
+        ctrl._trendlines = tl
+
+        hc = []
+        for c in pend.get("h_counts", []):
+            try:
+                t0, y0, t1, ty = c[:4]
+                hc.append((conv(t0), float(y0), conv(t1), float(ty)))
+            except Exception:
+                continue
+        ctrl._h_counts = hc
+
+        view = pend.get("view")
+        if view:
+            try:
+                ax1.set_xlim(conv(view["x0"]), conv(view["x1"]))
+                ax1.set_ylim(float(view["y0"]), float(view["y1"]))
+            except Exception:
+                pass
+
+        self._pnf_pending_restore = None
+
+    def _pnf_swap_drawings(self, new_sym: str, new_tf: str,
+                           restore: bool = True) -> None:
+        """Scope drawn trendlines / h-counts to the active (symbol, timeframe).
+
+        Captures the controller's current drawings (column coords → timestamps)
+        into an in-session cache under the PREVIOUS context, then — when *restore*
+        is True — either queues the new context's cached drawings for restore
+        after the render, or clears the controller so the new timeframe starts
+        blank. No-op when the context is unchanged (e.g. a box-value re-render on
+        the same TF keeps its lines).
+
+        *restore* is False when an explicit Save/Load restore is already queued:
+        that payload is authoritative, so we only capture the outgoing context's
+        scratch drawings and update the pointer, leaving the queued restore intact.
+
+        In-session only: the cache lives for the app session; the explicit Save
+        button remains the path to persist drawings to disk per (symbol, tf).
+        """
+        new_ctx = (new_sym, str(new_tf))
+        if new_ctx == self._pnf_draw_ctx:
+            return
+
+        ctrl = self._pnf_ctrl
+
+        # Capture the outgoing context's drawings, anchored to timestamps so they
+        # survive the next chart's different column indexing. Uses the still-current
+        # _pnf_timestamps (old chart); skipped when unavailable.
+        if self._pnf_draw_ctx is not None and self._pnf_timestamps:
+            tl = []
+            for e in ctrl._trendlines:
+                x0, y0, x1, y1 = e[:4]
+                mode = e[4] if len(e) > 4 else "free"
+                tl.append([self._pnf_col_to_time(x0), y0,
+                           self._pnf_col_to_time(x1), y1, mode])
+            hc = []
+            for c in ctrl._h_counts:
+                x0, y0, x1, ty = c[:4]
+                hc.append([self._pnf_col_to_time(x0), y0,
+                           self._pnf_col_to_time(x1), ty])
+            if tl or hc:
+                self._pnf_draw_cache[self._pnf_draw_ctx] = {
+                    "trendlines": tl, "h_counts": hc}
+            else:
+                self._pnf_draw_cache.pop(self._pnf_draw_ctx, None)
+
+        # Prepare the incoming context (unless an explicit restore owns it).
+        if restore:
+            cached = self._pnf_draw_cache.get(new_ctx)
+            if cached:
+                self._pnf_pending_restore = {
+                    "symbol":     new_sym,
+                    "tf":         str(new_tf),
+                    "anchor":     "time",
+                    "trendlines": cached["trendlines"],
+                    "h_counts":   cached["h_counts"],
+                    "view":       None,
+                }
+            else:
+                ctrl.clear_trendlines()
+
+        self._pnf_draw_ctx = new_ctx
 
     def _pnf_reposition_axes(self) -> None:
         """Lightweight live resize: reposition ax1/ax2 without fig.clf()."""
@@ -3319,6 +3948,12 @@ class UIBuilderMixin:
         ind_name  = self.pnf_ind_var.get()
         params    = self.pnf_params_var.get()
         fetch_key = (symbol, interval, limit)   # source intentionally excluded
+
+        # Scope drawn tools to (symbol, timeframe): swap the controller's drawings
+        # when the context changes. When an explicit Save/Load restore is already
+        # queued it is authoritative, so capture only (restore=False).
+        self._pnf_swap_drawings(symbol, interval,
+                                restore=self._pnf_pending_restore is None)
 
         self._pnf_wcfg(self._pnf_run_btn,state="disabled")
 
@@ -3462,29 +4097,121 @@ class UIBuilderMixin:
         finally:
             self._pnf_live_fetching = False
 
+    # Interval → candle duration in seconds (used by live inject boundary check).
+    _PNF_INTERVAL_SECS: dict = {
+        "1": 60,      "3": 180,    "5": 300,    "15": 900,
+        "30": 1800,   "60": 3600,  "120": 7200, "240": 14400,
+        "360": 21600, "720": 43200, "D": 86400, "W": 604800, "M": 2592000,
+    }
+
     def _pnf_live_inject(self, price: float) -> None:
-        """Main-thread callback: patch cache, run engine, update active scatter only."""
+        """Main-thread callback: patch cache, run engine, update active scatter only.
+
+        Candle boundary check: if wall-clock time has advanced past the end of the
+        last cached candle, a new fully-initialised row is appended (OHLC = price,
+        Volume = 0) rather than corrupting the closed historical candle.
+        """
         if self._pnf_df_cache is None or self._pnf_df_cache.empty:
             return
         try:
-            idx = self._pnf_df_cache.index[-1]
-            self._pnf_df_cache.at[idx, "Close"] = price
-            self._pnf_df_cache.at[idx, "High"]  = max(float(self._pnf_df_cache.at[idx, "High"]),  price)
-            self._pnf_df_cache.at[idx, "Low"]   = min(float(self._pnf_df_cache.at[idx, "Low"]),   price)
+            import pandas as pd
+
+            interval_sec = self._PNF_INTERVAL_SECS.get(
+                self.pnf_interval_var.get(), 3600
+            )
+            last_row  = self._pnf_df_cache.iloc[-1]
+            now       = datetime.now()           # tz-naive Athens local — matches Time column
+
+            # Determine whether a new candle has started
+            new_candle = False
+            try:
+                last_time  = pd.Timestamp(last_row["Time"])
+                new_candle = now > last_time + timedelta(seconds=interval_sec)
+            except Exception:
+                pass   # unparseable Time — fall back to update-in-place
+
+            if new_candle:
+                # New candle: append a fully initialised row so the engine sees
+                # a clean OHLCV bar.  Open = High = Low = Close = current price.
+                try:
+                    next_time = pd.Timestamp(last_row["Time"]) + timedelta(seconds=interval_sec)
+                except Exception:
+                    next_time = pd.Timestamp(now)
+                new_row = pd.DataFrame([{
+                    "Open":   price, "High": price,
+                    "Low":    price, "Close": price,
+                    "Volume": 0,    "Time":  next_time,
+                }])
+                self._pnf_df_cache = pd.concat(
+                    [self._pnf_df_cache, new_row], ignore_index=True
+                )
+            else:
+                # Same candle: update Close/High/Low in place
+                idx = self._pnf_df_cache.index[-1]
+                self._pnf_df_cache.at[idx, "Close"] = price
+                self._pnf_df_cache.at[idx, "High"]  = max(float(last_row["High"]),  price)
+                self._pnf_df_cache.at[idx, "Low"]   = min(float(last_row["Low"]),   price)
 
             boxval   = float(self.pnf_boxval_var.get() or 14)
             reversal = max(1, int(self.pnf_reversal_var.get() or 3))
             from pnf_chart import PnFEngine
-            result = PnFEngine(
-                box_method=self.pnf_method_var.get(),
-                box_value=boxval,
-                reversal=reversal,
-                price_source=self.pnf_source_var.get(),
-            ).build(self._pnf_df_cache)
+            method   = self.pnf_method_var.get()
+            source   = self.pnf_source_var.get()
+            interval = self.pnf_interval_var.get()
+            engine = PnFEngine(
+                box_method=method, box_value=boxval,
+                reversal=reversal, price_source=source,
+            )
 
-            self._pnf_live_fast_update(result)
+            # ── Skip-unchanged fast path ──────────────────────────────────────
+            # P&F is a box-quantised transform and only the last candle mutates
+            # between ticks, so a rebuild is provably identical when the engine
+            # config, box_size, row count, and the last candle's snapped footprint
+            # are all unchanged. In that case build/alert/blit would be no-ops, so
+            # skip them and just refresh the live price text. fp=None forces a
+            # rebuild (fail-safe). Footprint is restricted to the engine's consumed
+            # input set (box_size already covers Close's ATR effect in HL mode).
+            df = self._pnf_df_cache
+            try:
+                box_size = engine.get_box_size(df)
+                last     = df.iloc[-1]
+                if source == "Close":
+                    foot = (PnFEngine._snap_high(float(last["Close"]), box_size),)
+                else:  # "High/Low"
+                    foot = (PnFEngine._snap_high(float(last["High"]), box_size),
+                            PnFEngine._snap_low (float(last["Low"]),  box_size))
+                fp = (method, boxval, reversal, source, interval,
+                      box_size, len(df)) + foot
+            except Exception:
+                fp = None
+
+            if fp is not None and fp == getattr(self, "_pnf_live_fp", None):
+                # Rebuild would be identical → chart already correct.
+                self._pnf_wcfg(self._pnf_status_lbl,
+                    text=f"● Live  {price:,.4f}", text_color=_RED)
+                return
+
+            result = engine.build(df)
+
+            # Capture pre-alert baseline: if the pattern set changes (e.g. a
+            # Double Top Breakout appears as the active column extends past a
+            # prior high — same column, no reversal), the pattern scatter must
+            # be recreated via rerender rather than just blitted in-place.
+            _pre_patterns = set(self._pnf_last_patterns)
+            self._pnf_alert_new_patterns(result, price)
+            _cur_patterns = set(zip(
+                result.get("pattern_markers_x", []),
+                result.get("pattern_labels", []),
+            ))
+
+            if _cur_patterns != _pre_patterns:
+                self._pnf_rerender()
+            else:
+                self._pnf_live_fast_update(result)
+
             self._pnf_wcfg(self._pnf_status_lbl,
                 text=f"● Live  {price:,.4f}", text_color=_RED)
+            self._pnf_live_fp = fp
         except Exception as exc:
             logger.warning("P&F live inject error: %s", exc)
 
@@ -3492,17 +4219,21 @@ class UIBuilderMixin:
         """
         Fast live-tick path: update only the faded active-column scatter artists
         via set_offsets() + draw_idle() — no fig.clf(), no axis rebuild.
-        Falls back to a full _pnf_rerender() when a column reversal is detected.
+        Uses incremental _pnf_live_col_update() on column reversal to avoid freeze.
+        Falls back to _pnf_rerender() only when scatter artists are missing.
         """
         import numpy as np
 
         new_acn = result.get("active_col_num", -1)
 
-        # Reversal → new column appeared; need full redraw to show it
-        if (new_acn != self._pnf_active_col_num
-                or self._pnf_live_scat_bull is None
-                or self._pnf_live_scat_bear is None):
+        # Missing scatter artists → need full initial draw
+        if self._pnf_live_scat_bull is None or self._pnf_live_scat_bear is None:
             self._pnf_rerender()
+            return
+
+        # Reversal → new column appeared; incremental update instead of full redraw
+        if new_acn != self._pnf_active_col_num:
+            self._pnf_live_col_update(result)
             return
 
         abx = result.get("act_bull_x", [])
@@ -3513,10 +4244,229 @@ class UIBuilderMixin:
         bull_off = np.column_stack([abx, aby]) if abx else np.zeros((0, 2))
         bear_off = np.column_stack([aox, aoy]) if aox else np.zeros((0, 2))
 
-        self._pnf_live_scat_bull.set_offsets(bull_off)
-        self._pnf_live_scat_bear.set_offsets(bear_off)
+        # Reposition the reversal line/label in place (the active column's extreme
+        # may have moved this tick). Drawn by the blit fast-path as a dynamic artist.
+        self._pnf_update_reversal_line(result.get("reversal_price"),
+                                       result.get("reversal_dir"),
+                                       result.get("active_col_num", -1))
+        self._pnf_update_nextbox_line(result.get("next_box_price"),
+                                      result.get("next_box_dir"),
+                                      result.get("active_col_num", -1))
 
-        self.canvas_pnf.draw_idle()
+        if self._pnf_blit_mgr is not None:
+            # Fast path: restore cached background + overdraw only the active
+            # column scatter — zero fig.clf(), zero axis rebuild, zero grid render.
+            self._pnf_blit_mgr.blit_live(bull_off, bear_off)
+        else:
+            self._pnf_live_scat_bull.set_offsets(bull_off)
+            self._pnf_live_scat_bear.set_offsets(bear_off)
+            self.canvas_pnf.draw_idle()
+
+    def _pnf_live_col_update(self, result: dict) -> None:
+        """
+        Incremental column update — called when a reversal creates a new P&F column.
+
+        Updates the historical and active scatter offsets in-place (set_offsets)
+        then invalidates + recaptures the blit background.  Avoids fig.clf() and
+        axis rebuild so even a 1-box reversal on a large chart does not freeze the UI.
+
+        Falls back to _pnf_rerender() when:
+          • historical scatter artists do not exist yet (first column after empty open)
+          • an indicator subplot is active (ax2 needs x-aligned data update)
+          • pattern markers changed (new signals need scatter artist recreation)
+        """
+        import numpy as np
+
+        # Guard 1: no historical scatter artist to update in place
+        if self._pnf_hist_scat_bull is None and len(result.get("hist_bull_x", [])):
+            self._pnf_rerender()
+            return
+        if self._pnf_hist_scat_bear is None and len(result.get("hist_bear_x", [])):
+            self._pnf_rerender()
+            return
+
+        # Guard 2: indicator subplot active — x-aligned data must be recomputed
+        if getattr(self, "ax_pnf2", None) is not None:
+            self._pnf_rerender()
+            return
+
+        # Guard 3: pattern markers changed — scatter artists need recreation
+        new_px = result.get("pattern_markers_x", [])
+        new_pl = result.get("pattern_labels", [])
+        if set(zip(new_px, new_pl)) != self._pnf_last_patterns:
+            self._pnf_rerender()
+            return
+
+        # ── Incremental scatter update ────────────────────────────────────────
+        hbx = result.get("hist_bull_x", result["bull_x"])
+        hby = result.get("hist_bull_y", result["bull_y"])
+        hox = result.get("hist_bear_x", result["bear_x"])
+        hoy = result.get("hist_bear_y", result["bear_y"])
+        abx = result.get("act_bull_x", [])
+        aby = result.get("act_bull_y", [])
+        aox = result.get("act_bear_x", [])
+        aoy = result.get("act_bear_y", [])
+
+        h_bull = np.column_stack([hbx, hby]) if len(hbx) else np.zeros((0, 2))
+        h_bear = np.column_stack([hox, hoy]) if len(hox) else np.zeros((0, 2))
+        a_bull = np.column_stack([abx, aby]) if len(abx) else np.zeros((0, 2))
+        a_bear = np.column_stack([aox, aoy]) if len(aox) else np.zeros((0, 2))
+
+        if self._pnf_hist_scat_bull is not None:
+            self._pnf_hist_scat_bull.set_offsets(h_bull)
+        if self._pnf_hist_scat_bear is not None:
+            self._pnf_hist_scat_bear.set_offsets(h_bear)
+        self._pnf_live_scat_bull.set_offsets(a_bull)
+        self._pnf_live_scat_bear.set_offsets(a_bear)
+
+        self._pnf_active_col_num = result.get("active_col_num", -1)
+
+        # Move the reversal line/label to the new active column (new direction
+        # and price). Recaptured into the background just below.
+        self._pnf_update_reversal_line(result.get("reversal_price"),
+                                       result.get("reversal_dir"),
+                                       self._pnf_active_col_num)
+        self._pnf_update_nextbox_line(result.get("next_box_price"),
+                                      result.get("next_box_dir"),
+                                      self._pnf_active_col_num)
+
+        # Invalidate blit background (historical scatter changed) then recapture.
+        # capture_background() does one canvas.draw() to rasterise the updated
+        # scatter positions before saving the background buffer.
+        if self._pnf_blit_mgr is not None:
+            self._pnf_blit_mgr.invalidate()
+            try:
+                self.canvas_pnf.get_tk_widget().after(
+                    0, self._pnf_blit_mgr.capture_background)
+            except Exception:
+                self.canvas_pnf.draw_idle()
+        else:
+            self.canvas_pnf.draw_idle()
+
+    def _pnf_alert_new_patterns(self, result: dict, price: float) -> None:
+        """Compare result patterns against the stored baseline; log + alert for each new one.
+
+        Called exclusively from _pnf_live_inject so alerts only fire during live
+        monitoring — never on full renders or visual-param-only changes.
+        """
+        p_x   = result.get("pattern_markers_x", [])
+        p_y   = result.get("pattern_markers_y", [])
+        p_lab = result.get("pattern_labels",    [])
+
+        new_patterns = set(zip(p_x, p_lab))
+        fresh = sorted(new_patterns - self._pnf_last_patterns, key=lambda t: (t[0], t[1]))
+        self._pnf_last_patterns = new_patterns
+
+        if not fresh:
+            return
+
+        symbol   = self.pnf_symbol_var.get().strip().upper() or "BTCUSDT"
+        interval = self.pnf_interval_var.get()
+
+        _price_map = {(cx, lb): py for cx, lb, py in zip(p_x, p_lab, p_y)}
+
+        for col_num, label in fresh:
+            pat_price = _price_map.get((col_num, label), price)
+
+            # Log to signals.db (non-blocking enqueue)
+            try:
+                self.signal_logger.log(
+                    asset=symbol,
+                    tf=interval,
+                    signal=f"PnF: {label}",
+                    price=pat_price,
+                )
+            except Exception as _e:
+                logger.warning("P&F signal_logger error: %s", _e)
+
+    # ── Reversal line (active column) ──────────────────────────────────────────
+
+    def _pnf_draw_reversal_line(self, ax1, rev_price, rev_dir, acn) -> None:
+        """Create the reversal-price line + label on the active (last) column.
+
+        Stores the Line2D / Text handles on self for in-place live updates.
+        No-op (handles cleared) when there is nothing valid to draw: no price,
+        no active column, or a non-positive price on a log axis.
+        """
+        self._pnf_rev_line  = None
+        self._pnf_rev_label = None
+        if rev_price is None or acn is None or acn < 0:
+            return
+        if self._pnf_log_var.get() and rev_price <= 0:
+            return
+        color = _RED if rev_dir == "down" else _GRN
+        (self._pnf_rev_line,) = ax1.plot(
+            [acn - 0.5, acn + 0.5], [rev_price, rev_price],
+            color=color, linestyle="--", linewidth=1.6, zorder=6,
+            solid_capstyle="butt")
+        self._pnf_rev_label = ax1.text(
+            acn + 0.55, rev_price, f"{rev_price:.6g}",
+            va="center", ha="left", fontsize=9, color=color, fontweight="bold",
+            zorder=7,
+            bbox=dict(boxstyle="round,pad=0.2", fc="white", ec=color, lw=0.8))
+
+    def _pnf_update_reversal_line(self, rev_price, rev_dir, acn) -> None:
+        """Reposition the existing reversal line/label in place (live ticks).
+
+        Cheap no-op when the artists do not exist or the price is invalid; the
+        artists are part of the blit manager's dynamic set, so the caller only
+        needs to blit afterwards.
+        """
+        line, label = self._pnf_rev_line, self._pnf_rev_label
+        if (line is None or label is None or rev_price is None
+                or acn is None or acn < 0):
+            return
+        color = _RED if rev_dir == "down" else _GRN
+        line.set_data([acn - 0.5, acn + 0.5], [rev_price, rev_price])
+        line.set_color(color)
+        label.set_position((acn + 0.55, rev_price))
+        label.set_text(f"{rev_price:.6g}")
+        label.set_color(color)
+        _bp = label.get_bbox_patch()
+        if _bp is not None:
+            _bp.set_edgecolor(color)
+
+    # ── Next-box line (active column) ───────────────────────────────────────────
+
+    def _pnf_draw_nextbox_line(self, ax1, nbx_price, nbx_dir, acn) -> None:
+        """Create the next-box price line + label on the active (last) column.
+
+        Marks the level one box_size beyond the current extreme — the price a
+        same-direction move must reach to print the next box (column
+        continuation). Black dotted, to contrast with the green/red dashed
+        reversal line. Stores the handles for in-place live updates; no-op when
+        there is nothing valid to draw.
+        """
+        self._pnf_nextbox_line  = None
+        self._pnf_nextbox_label = None
+        if nbx_price is None or acn is None or acn < 0:
+            return
+        if self._pnf_log_var.get() and nbx_price <= 0:
+            return
+        (self._pnf_nextbox_line,) = ax1.plot(
+            [acn - 0.5, acn + 0.5], [nbx_price, nbx_price],
+            color="black", linestyle=":", linewidth=1.6, zorder=6,
+            solid_capstyle="butt")
+        self._pnf_nextbox_label = ax1.text(
+            acn + 0.55, nbx_price, f"▸ {nbx_price:.6g}",
+            va="center", ha="left", fontsize=9, color="black", fontweight="bold",
+            zorder=7,
+            bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="black", lw=0.8))
+
+    def _pnf_update_nextbox_line(self, nbx_price, nbx_dir, acn) -> None:
+        """Reposition the existing next-box line/label in place (live ticks).
+
+        Cheap no-op when the artists do not exist or the price is invalid; the
+        artists are part of the blit manager's dynamic set, so the caller only
+        needs to blit afterwards.
+        """
+        line, label = self._pnf_nextbox_line, self._pnf_nextbox_label
+        if (line is None or label is None or nbx_price is None
+                or acn is None or acn < 0):
+            return
+        line.set_data([acn - 0.5, acn + 0.5], [nbx_price, nbx_price])
+        label.set_position((acn + 0.55, nbx_price))
+        label.set_text(f"▸ {nbx_price:.6g}")
 
     # ── Renderer ──────────────────────────────────────────────────────────────
 
@@ -3537,6 +4487,24 @@ class UIBuilderMixin:
         import numpy as np
         from matplotlib.ticker import FuncFormatter
 
+        # A full render supersedes any live skip-fingerprint, so the next live
+        # tick rebuilds at least once against the freshly drawn chart. Placed in
+        # _pnf_draw (not _pnf_run_engine) so it also covers the fetch/reload path
+        # (_pnf_worker → _pnf_draw), which bypasses _pnf_run_engine.
+        self._pnf_live_fp = None
+
+        # Config change detection (CRITICAL EDGE CASE 3):
+        # clear the pattern baseline whenever the user switches symbol, timeframe,
+        # or box parameters — otherwise stale (col_num, label) pairs would suppress
+        # fresh alerts on a completely different chart configuration.
+        _alert_cfg = (
+            symbol, interval,
+            self.pnf_method_var.get(), self.pnf_boxval_var.get(), reversal,
+        )
+        if _alert_cfg != self._pnf_last_alert_cfg:
+            self._pnf_last_patterns.clear()
+            self._pnf_last_alert_cfg = _alert_cfg
+
         # Capture current xlim before clf() destroys the axes
         _saved_xlim = None
         if not reset_view:
@@ -3553,6 +4521,15 @@ class UIBuilderMixin:
         columns  = result["columns"]
         box_size = result["box_size"]
         col_last = result.get("col_last_idx", [])
+        rev_price = result.get("reversal_price")
+        rev_dir   = result.get("reversal_dir")
+        nbx_price = result.get("next_box_price")
+        nbx_dir   = result.get("next_box_dir")
+        # Per-column timestamps (epoch ms) for save/load coordinate anchoring.
+        self._pnf_timestamps = [
+            _ms for _ms in (self._pnf_ts_ms(t) for t in result.get("timestamps", []))
+            if _ms is not None
+        ]
         self._pnf_ctrl.set_box_size(box_size)
 
         has_data = len(bull_x) + len(bear_x) > 0
@@ -3615,8 +4592,19 @@ class UIBuilderMixin:
             except Exception:
                 pass
 
-        # Marker size inversely proportional to column count for readable density
-        s = max(60, min(500, int(16000 / n_cols)))
+        # Read Viewport limit (used for marker sizing)
+        try:
+            _viewport = max(10, int(self.pnf_viewport_var.get() or "60"))
+        except (ValueError, AttributeError):
+            _viewport = 60
+
+        # Marker size based on what will actually be visible — avoids mis-sized markers
+        # on first render (xlim_changed callback hasn't fired yet at this point).
+        if _saved_xlim is not None:
+            visible_cols = max(1.0, _saved_xlim[1] - _saved_xlim[0])
+        else:
+            visible_cols = float(min(n_cols, _viewport))
+        s = max(60, min(500, int(16000 / max(1, visible_cols))))
 
         # ── Historical locked columns — full opacity ──────────────────────────
         h_bull_x = result.get("hist_bull_x", bull_x)
@@ -3624,13 +4612,19 @@ class UIBuilderMixin:
         h_bear_x = result.get("hist_bear_x", bear_x)
         h_bear_y = result.get("hist_bear_y", bear_y)
         if len(h_bull_x):
-            ax1.scatter(h_bull_x, h_bull_y,
-                        marker=r"$\mathbf{X}$",
-                        c=_GRN, s=s, linewidths=0, zorder=4)
+            self._pnf_hist_scat_bull = ax1.scatter(
+                h_bull_x, h_bull_y,
+                marker=r"$\mathbf{X}$",
+                c=_GRN, s=s, linewidths=0, zorder=4)
+        else:
+            self._pnf_hist_scat_bull = None
         if len(h_bear_x):
-            ax1.scatter(h_bear_x, h_bear_y,
-                        marker=r"$\mathbf{O}$",
-                        c=_RED, s=s, linewidths=0, zorder=4)
+            self._pnf_hist_scat_bear = ax1.scatter(
+                h_bear_x, h_bear_y,
+                marker=r"$\mathbf{O}$",
+                c=_RED, s=s, linewidths=0, zorder=4)
+        else:
+            self._pnf_hist_scat_bear = None
 
         # ── Active (unconfirmed) column — faded; updated in-place during live ticks
         a_bull_x = np.asarray(result.get("act_bull_x", []), dtype=float)
@@ -3647,6 +4641,55 @@ class UIBuilderMixin:
             c=_RED, s=s, linewidths=0, zorder=4, alpha=0.35)
         self._pnf_active_col_num = result.get("active_col_num", -1)
 
+        # ── Reversal line — the price the active column must reach to flip ─────
+        # Drawn as a short horizontal segment over the active (last) column with
+        # the exact price labelled at its right edge. Down-reversal (X col) is
+        # red, up-reversal (O col) is green. Skipped on a log axis if ≤ 0.
+        self._pnf_draw_reversal_line(ax1, rev_price, rev_dir, self._pnf_active_col_num)
+
+        # ── Next-box line — the price to print one more box (same direction) ──
+        # Black dotted segment over the active column, one box_size beyond the
+        # current extreme. Contrasts with the green/red dashed reversal line.
+        self._pnf_draw_nextbox_line(ax1, nbx_price, nbx_dir, self._pnf_active_col_num)
+
+        # ── Pattern signal markers (▲ bull / ▼ bear) ─────────────────────────
+        from pnf_chart import (PATTERN_GROUPS    as _PNF_PG,
+                               _PATTERN_GROUP_MAP as _PNF_PGM,
+                               COLOR_BULL         as _CB,
+                               COLOR_BEAR         as _CR)
+        _active_grps = {
+            _PNF_PG[j]
+            for j, _v in enumerate(self._pnf_pattern_vars)
+            if _v.get() == 1
+        } if self._pnf_pattern_vars else set(_PNF_PG)
+
+        _p_x   = result.get("pattern_markers_x", [])
+        _p_y   = result.get("pattern_markers_y", [])
+        _p_lab = result.get("pattern_labels",    [])
+        _p_col = result.get("pattern_colors",    [])
+
+        _bull_px: list = []; _bull_py: list = []
+        _bear_px: list = []; _bear_py: list = []
+        for _x, _y, _lab, _col in zip(_p_x, _p_y, _p_lab, _p_col):
+            if _PNF_PGM.get(_lab) not in _active_grps:
+                continue
+            if _col == _CB:
+                _bull_px.append(_x); _bull_py.append(_y)
+            else:
+                _bear_px.append(_x); _bear_py.append(_y)
+
+        s_pat = max(80, min(600, int(s * 1.4)))
+        self._pnf_pat_scat_bull = ax1.scatter(
+            _bull_px, _bull_py,
+            marker="^", c=_CB, s=s_pat,
+            linewidths=0.6, edgecolors="white", zorder=5,
+        ) if _bull_px else None
+        self._pnf_pat_scat_bear = ax1.scatter(
+            _bear_px, _bear_py,
+            marker="v", c=_CR, s=s_pat,
+            linewidths=0.6, edgecolors="white", zorder=5,
+        ) if _bear_px else None
+
         # ── Log scale ────────────────────────────────────────────────────────
         if self._pnf_log_var.get():
             ax1.set_yscale("log")
@@ -3658,15 +4701,28 @@ class UIBuilderMixin:
                     f"{x:.6g}"
                 )
             ))
+            # Pin gridlines to the actual P&F box levels so they coincide
+            # with markers.  True centering between boxes is impossible with
+            # a linear box grid on a log axis; landing ON markers is the best
+            # achievable alignment.  FixedLocator filters to visible range
+            # automatically on each redraw, so no performance issue.
+            from matplotlib.ticker import FixedLocator as _FixedLocator
+            _log_ticks = np.unique(all_y).tolist()
+            if _log_ticks:
+                ax1.yaxis.set_major_locator(_FixedLocator(_log_ticks))
 
         # ── Axis limits with square-cell initial view ─────────────────────────
         _psar_all_y = _psar_bull_y + _psar_bear_y
         _raw_ymin = min(float(all_y.min()), min(_psar_all_y)) if _psar_all_y else float(all_y.min())
         _raw_ymax = max(float(all_y.max()), max(_psar_all_y)) if _psar_all_y else float(all_y.max())
+        # Keep the reversal line inside the visible range (linear scale; on log
+        # only when positive) so it is always visible at the right edge.
+        if rev_price is not None and (rev_price > 0 or not self._pnf_log_var.get()):
+            _raw_ymin = min(_raw_ymin, float(rev_price))
+            _raw_ymax = max(_raw_ymax, float(rev_price))
         y_min = _raw_ymin - box_size
         y_max = _raw_ymax + box_size
 
-        _ZOOM_COLS   = 50
         _xlim_hi_max = float(n_cols) - 0.5
         _ylim_lo, _ylim_hi = y_min, y_max
 
@@ -3675,43 +4731,29 @@ class UIBuilderMixin:
             _xlim_lo = max(-0.5, _saved_xlim[0])
             _xlim_hi = min(_xlim_hi_max, _saved_xlim[1])
         else:
-            # Full Render — snap to last 100 columns with square-cell initial view
-            _n_visible = min(n_cols, _ZOOM_COLS)
+            # Full Render — use the user's Viewport setting; show the most
+            # recent _viewport columns aligned to the right edge.
+            _n_visible = min(n_cols, _viewport)
             _xlim_hi   = _xlim_hi_max
             _xlim_lo   = float(n_cols - _n_visible) - 0.5
 
-            try:
-                _cw = self.canvas_pnf.get_tk_widget().winfo_width()
-                _ch = self.canvas_pnf.get_tk_widget().winfo_height()
-                if _cw > 1 and _ch > 1:
-                    _eff_w = _cw * 0.96
-                    _eff_h = _ch * (self._pnf_split * 0.90 if show_ind else 0.91)
-                    _ratio = _eff_w / _eff_h
-                    _n_data_boxes = (y_max - y_min) / box_size
-                    _n_ideal_cols = _n_data_boxes * _ratio
-
-                    if _n_visible > _n_ideal_cols:
-                        # Visible columns taller than screen → expand Y
-                        _yr_new  = _n_visible / _ratio * box_size
-                        _yc      = (y_min + y_max) / 2.0
-                        _ylim_lo = _yc - _yr_new / 2.0
-                        _ylim_hi = _yc + _yr_new / 2.0
-                    else:
-                        # Screen wider than visible columns → anchor right edge, extend left
-                        _xlim_hi = _xlim_hi_max
-                        _xlim_lo = max(-0.5, _xlim_hi - _n_ideal_cols)
-            except Exception:
-                pass
-
         if not self._pnf_log_var.get():
-            # Anchor to data grid (all_y are exact box_size multiples from _snap()).
-            # Extend far beyond the visible ylim so the grid survives pan/zoom.
-            _ref    = float(all_y.min()) - 0.5 * box_size   # box-aligned baseline
-            _y_span = float(all_y.max() - all_y.min()) + box_size
-            _n_ext  = max(int(np.ceil(_y_span / box_size)), 100)  # ≥100 boxes each side
-            ax1.set_yticks(_ref + np.arange(-_n_ext, _n_ext + int(np.ceil(_y_span / box_size)) + 1) * box_size)
+            from matplotlib.ticker import FuncFormatter as _FF
+            # Major ticks: labels at actual box prices (n × box_size from 0)
+            ax1.yaxis.set_major_locator(_BoxCenterLocator(box_size))
+            ax1.yaxis.set_major_formatter(_FF(lambda x, _: f"{x:.6g}"))
+            # Minor ticks: cell-boundary gridlines between markers (no labels)
+            ax1.yaxis.set_minor_locator(_BoxGridLocator(box_size))
+            ax1.yaxis.grid(False, which="major")
+            ax1.yaxis.grid(True,  which="minor",
+                           color="#dddddd", linewidth=0.5, linestyle="-")
+            ax1.tick_params(axis="y", which="minor", length=0)
         ax1.set_ylim(_ylim_lo, _ylim_hi)
         ax1.set_xlim(_xlim_lo, _xlim_hi)
+        ax1.callbacks.connect(
+            "xlim_changed",
+            lambda _ax: self._pnf_on_xlim_changed(_ax),
+        )
 
         # ── Vertical column grid — full data range so grid survives pan ───────
         ax1.set_xticks(np.arange(-0.5, float(n_cols) + 0.5, 1.0), minor=True)
@@ -3796,13 +4838,215 @@ class UIBuilderMixin:
             _bot = 0.14 if show_ind else 0.12
             fig.subplots_adjust(bottom=_bot)
 
+        # ── Restore a queued saved analysis (drawings + view), then paint ─────
+        # Only on the full render triggered by the matching load.
+        _pend = self._pnf_pending_restore
+        if (reset_view and _pend
+                and _pend.get("symbol") == symbol and _pend.get("tf") == str(interval)):
+            self._pnf_apply_pending_restore(ax1)
+
         # ── Re-paint persisted trendlines ─────────────────────────────────────
         self._pnf_ctrl.redraw_trendlines(ax1)
 
+        # Silently record the full pattern set as the new baseline.
+        # Alerts only fire via _pnf_alert_new_patterns (called from _pnf_live_inject),
+        # so this ensures the first live tick only alerts on patterns that appear AFTER
+        # the user rendered the chart — not on all historical patterns already visible.
+        _baseline_x   = result.get("pattern_markers_x", [])
+        _baseline_lab = result.get("pattern_labels",    [])
+        self._pnf_last_patterns = set(zip(_baseline_x, _baseline_lab))
+
+        # ── Atomic write: pnf_signal.json (P&F → engine.py bridge) ───────────
+        # Written after every render so engine.py always has the freshest state.
+        # CRITICAL EDGE CASE 4: write to a temp file first, then os.replace() so
+        # engine.py never reads a half-written file (atomic on all major platforms).
+        try:
+            import os as _os
+            _pnf_dir_path = Path(__file__).parent
+            _pnf_payload  = {
+                "symbol":          symbol,
+                "interval":        interval,
+                "timestamp":       datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+                "direction":       "BULL" if (columns and columns[-1]["type"] == "X") else "BEAR",
+                "active_patterns": sorted(set(result.get("pattern_labels", []))),
+                "box_size":        box_size,
+                "active_col":      result.get("active_col_num", -1),
+                "last_price":      float(df["Close"].iloc[-1]) if df is not None and not df.empty else 0.0,
+                "valid":           True,
+            }
+            _tmp = str(_pnf_dir_path / "pnf_signal_temp.json")
+            _fin = str(_pnf_dir_path / "pnf_signal.json")
+            with open(_tmp, "w", encoding="utf-8") as _f:
+                json.dump(_pnf_payload, _f, indent=2)
+            _os.replace(_tmp, _fin)
+        except Exception as _e:
+            logger.warning("P&F JSON bridge write error: %s", _e)
+
+        # draw_idle() updates the screen; capture happens 80 ms later once
+        # the Tk geometry pass has settled and the canvas has correct pixel dims.
         self.canvas_pnf.draw_idle()
+
+        # ── Blit manager: (re)create, wire to controller, schedule capture ──────
+        from pnf_chart import PnFBlitManager
+        if self._pnf_blit_mgr is not None:
+            self._pnf_blit_mgr.disconnect()
+        self._pnf_blit_mgr = PnFBlitManager(ax1, self.canvas_pnf)
+        _dyn = [a for a in (self._pnf_rev_line, self._pnf_rev_label,
+                            self._pnf_nextbox_line, self._pnf_nextbox_label)
+                if a is not None]
+        self._pnf_blit_mgr.setup(self._pnf_live_scat_bull, self._pnf_live_scat_bear,
+                                 dynamic_artists=_dyn)
+        self._pnf_ctrl.set_blit_manager(self._pnf_blit_mgr)
+        self.canvas_pnf.get_tk_widget().after(
+            80, self._pnf_blit_mgr.capture_background)
 
         self._pnf_wcfg(self._pnf_status_lbl,text="", text_color=_T3)
         self._pnf_wcfg(self._pnf_run_btn,state="normal", text="▶  Render")
+
+        # ── Phase 2: schedule square-cell aspect adjustment after canvas settles ─
+        # Only on full renders (reset_view=True) and linear scale.
+        # Expands ylim to fill the canvas rather than shrinking axes via set_aspect().
+        if reset_view and not self._pnf_log_var.get() and n_cols > 0:
+            self.canvas_pnf.get_tk_widget().after(
+                120, lambda _a=ax1, _b=box_size: self._pnf_adjust_aspect(_a, _b))
+
+    # ── Geometric integrity: expand ylim for square P&F cells ─────────────────
+
+    def _pnf_adjust_aspect(self, ax1: object, box_size: float) -> None:
+        """Square P&F cells and size X/O markers to fit exactly one cell each.
+
+        Two responsibilities:
+          1. Adjust ylim so 1 data column = 1 box_size in pixel space (square cells).
+          2. Set scatter marker sizes from the actual cell pixel width so each X/O
+             fills ~85 % of its cell without overflowing into the next.
+
+        Uses get_window_extent() for pixel-accurate measurements. Called after
+        full renders AND on every xlim change (zoom/pan) via _pnf_on_xlim_changed.
+        """
+        import numpy as np
+        try:
+            bbox = ax1.get_window_extent()
+            if bbox.width < 10 or bbox.height < 10:
+                return
+            xl, xr  = ax1.get_xlim()
+            yb, yt  = ax1.get_ylim()
+            n_vis        = max(xr - xl, 1e-9)
+            px_per_col   = bbox.width / n_vis
+
+            # ── 1. Marker size — pixel-accurate ──────────────────────────────
+            # Convert cell width from pixels → typographic points (72 pt = 1 in).
+            # s = area in pt².  Text markers ($\mathbf{X}$) render at ~sqrt(s) pt
+            # per side, so fill_factor = 0.75 → marker ≈ 87 % of cell width.
+            dpi      = self.canvas_pnf.figure.get_dpi()
+            cell_pt  = px_per_col * 72.0 / max(dpi, 1.0)
+            s        = float(max(20,  min(500, cell_pt ** 2 * 0.75)))
+            s_pat    = float(max(30,  min(600, s * 1.4)))
+            _needs_draw = False
+            for _sc, _sz in (
+                (self._pnf_hist_scat_bull,                       s),
+                (self._pnf_hist_scat_bear,                       s),
+                (getattr(self, '_pnf_live_scat_bull', None),     s),
+                (getattr(self, '_pnf_live_scat_bear', None),     s),
+                (self._pnf_pat_scat_bull,                        s_pat),
+                (self._pnf_pat_scat_bear,                        s_pat),
+            ):
+                if _sc is not None:
+                    _n = len(_sc.get_offsets())
+                    if _n:
+                        _sc.set_sizes(np.full(_n, _sz))
+                        _needs_draw = True
+
+            # ── 2. Square-cell ylim ───────────────────────────────────────────
+            needed_range  = bbox.height * box_size / px_per_col
+            current_range = yt - yb
+            if abs(needed_range - current_range) / max(1e-9, current_range) >= 0.02:
+                ymid = (yb + yt) / 2
+                ax1.set_ylim(ymid - needed_range / 2, ymid + needed_range / 2)
+                _needs_draw = True
+
+            if _needs_draw:
+                self.canvas_pnf.draw_idle()
+                if self._pnf_blit_mgr is not None:
+                    self._pnf_blit_mgr.invalidate()
+                    self.canvas_pnf.get_tk_widget().after(
+                        80, self._pnf_blit_mgr.capture_background)
+        except Exception:
+            pass
+
+    # ── Phase 3: adaptive Y-grid density ─────────────────────────────────────
+
+    # Multiplier ladder: pick the smallest step that keeps visible ticks ≤ 40.
+    _GRID_STEPS = (1, 2, 5, 10, 25, 50, 100, 250, 500)
+
+    def _pnf_on_ylim_changed(self, ax: object) -> None:
+        """Re-affirm locators on zoom/pan so they survive any Matplotlib internal reset."""
+        try:
+            bs = self._pnf_ctrl._box_size
+            if bs <= 0:
+                return
+            from matplotlib.ticker import FuncFormatter as _FF
+            ax.yaxis.set_major_locator(_BoxCenterLocator(bs))
+            ax.yaxis.set_major_formatter(_FF(lambda x, _: f"{x:.6g}"))
+            ax.yaxis.set_minor_locator(_BoxGridLocator(bs))
+            ax.yaxis.grid(False, which="major")
+            ax.yaxis.grid(True,  which="minor",
+                          color="#dddddd", linewidth=0.5, linestyle="-")
+            ax.tick_params(axis="y", which="minor", length=0)
+        except Exception:
+            pass
+
+    def _pnf_on_xlim_changed(self, ax: object) -> None:
+        """Re-square cells and resize markers when a zoom/pan xlim change settles.
+
+        Matplotlib fires xlim_changed many times during a single scroll-zoom or
+        click-drag pan. The pixel-accurate aspect recompute + canvas redraw is
+        expensive, so it is debounced with a trailing-edge timer: the blit
+        background is invalidated immediately (cheap), and the recompute+redraw
+        runs once, ~60 ms after the gesture stops. The settled end-state (cell
+        squareness, marker sizing) is identical to applying it on every event.
+        """
+        try:
+            if self._pnf_blit_mgr is not None:
+                self._pnf_blit_mgr.invalidate()
+            _prev = getattr(self, "_pnf_xlim_after_id", None)
+            if _prev is not None:
+                try:
+                    self.after_cancel(_prev)
+                except Exception:
+                    pass
+            self._pnf_xlim_after_id = self.after(
+                60, lambda _ax=ax: self._pnf_apply_xlim_aspect(_ax))
+        except Exception:
+            pass
+
+    def _pnf_apply_xlim_aspect(self, ax: object) -> None:
+        """Trailing-edge handler: apply pixel-accurate aspect + redraw once.
+
+        Invoked by the _pnf_on_xlim_changed debounce timer after a zoom/pan
+        gesture settles. Carries the same recompute as before — only the call
+        frequency changed.
+        """
+        self._pnf_xlim_after_id = None
+        try:
+            try:
+                _bs = getattr(getattr(self, '_pnf_ctrl', None), '_box_size', 0.0)
+                if _bs > 0 and not self._pnf_log_var.get():
+                    self._pnf_adjust_aspect(ax, _bs)
+            except Exception:
+                pass
+            self.canvas_pnf.draw_idle()
+            # Unconditional recapture: _pnf_adjust_aspect only schedules a
+            # capture when _needs_draw=True.  When cells are already square
+            # (or on log scale), draw_idle() above still invalidates _bg via
+            # the draw_event hook — ensure the blit background is refreshed.
+            if self._pnf_blit_mgr is not None:
+                try:
+                    self.canvas_pnf.get_tk_widget().after(
+                        80, self._pnf_blit_mgr.capture_background)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     # ── Axis stylers ──────────────────────────────────────────────────────────
 

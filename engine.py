@@ -24,8 +24,39 @@ from engine_events import (
     WaterfallErrorEvent,
     WaterfallResultEvent,
 )
+from async_loop import run_sync
+from candle_cache import CandleCache, interval_to_timedelta
 
 logger = logging.getLogger("QuantBot.Engine")
+
+# Default depth (in closed bars, AFTER indicator warm-up) for the index-wide
+# "last entry" historical search. ~3 years on a Daily timeframe.
+DEFAULT_BREADTH_LOOKBACK = 750
+
+_PNF_JSON_PATH = _Path(__file__).parent / "pnf_signal.json"
+_PNF_STALE_SECS = 3600.0   # treat JSON older than 1 hour as absent
+
+
+def _load_pnf_signal() -> "dict | None":
+    """Read pnf_signal.json; return None if missing, malformed, stale, or invalid.
+
+    Called from _fire_live_signal — fast path: returns None on any error so the
+    filter is silently skipped and the trade proceeds normally.
+    """
+    try:
+        if not _PNF_JSON_PATH.exists():
+            return None
+        payload = _json_mod.loads(_PNF_JSON_PATH.read_text(encoding="utf-8"))
+        if not payload.get("valid"):
+            return None
+        ts_str = payload.get("timestamp", "")
+        if ts_str:
+            age = (datetime.now() - datetime.fromisoformat(ts_str)).total_seconds()
+            if age > _PNF_STALE_SECS:
+                return None
+        return payload
+    except Exception:
+        return None
 
 
 def _scope_filter(
@@ -154,6 +185,16 @@ def _eval_op(val: float, op: str, target: float) -> bool:
 # boolean signal.  Their absolute value is used as the contribution weight
 # in the sentiment score, so a +2 counts twice as much as a +1.
 _SCORE_INDICATORS = frozenset({"StochRSI"})
+
+# Bybit linear/crypto symbols are quoted in these (e.g. BTCUSDT); stock tickers
+# (AAPL, MSFT, BRK-B) are not. Used to pick the day-change reference: crypto →
+# rolling 24h, stocks → open of the current session.
+_CRYPTO_QUOTES = ("USDT", "USDC", "USD", "PERP")
+
+
+def _is_crypto_symbol(sym: str) -> bool:
+    """True for Bybit-style crypto symbols, False for stock tickers."""
+    return str(sym).upper().endswith(_CRYPTO_QUOTES)
 
 
 def _or_chain(pairs) -> bool:
@@ -453,13 +494,16 @@ class BotEngineMixin:
         # ── DRC intercept: gate/modify before prices are computed ─────────────
         drc = getattr(self, "_drc", None)
         if drc is not None:
-            override = drc.evaluate_trade_risk(
+            # evaluate_trade_risk is a coroutine; dispatch it on the shared
+            # background loop (same bridge as on_signal) so the DRC risk gate
+            # actually runs and returns a real RiskOverride.
+            override = run_sync(drc.evaluate_trade_risk(
                 symbol           = asset,
                 signal_direction = signal,
                 base_tp_pct      = tp_pct,
                 base_sl_pct      = sl_pct,
                 base_leverage    = float(leverage) if leverage is not None else 5.0,
-            )
+            ))
             if override.action == "REJECT":
                 logger.info("DRC rejected %s %s — %s", signal, asset, override.reason)
                 return
@@ -468,6 +512,22 @@ class BotEngineMixin:
             if override.leverage is not None: leverage = override.leverage
             if override.action != "APPROVE":
                 logger.info("DRC %s %s — %s", signal, asset, override.reason)
+
+        # ── P&F direction filter — optional, skipped when JSON is missing/stale ─
+        # Active only when pnf_signal.json exists, is fresh (<1 h), valid=True,
+        # AND the symbol matches this asset.  Direction mismatch blocks the trade.
+        _pnf = _load_pnf_signal()
+        if _pnf is not None and _pnf.get("symbol") == asset:
+            _pnf_dir = _pnf.get("direction", "").upper().strip()
+            if _pnf_dir not in ("BULL", "BEAR"):
+                _pnf_dir = ""
+            _sig_dir = "BULL" if signal == "BUY" else "BEAR"
+            if _pnf_dir and _pnf_dir != _sig_dir:
+                logger.info(
+                    "P&F filter blocked %s %s — P&F direction=%s, signal=%s",
+                    signal, asset, _pnf_dir, _sig_dir,
+                )
+                return
 
         # Compute absolute TP/SL prices from entry price + percentages
         if sl_pct > 0:
@@ -482,7 +542,11 @@ class BotEngineMixin:
 
         def _call():
             try:
-                result = engine.on_signal(
+                # on_signal is a coroutine; run it on the shared background
+                # loop and block for the EngineResult. run_coroutine_threadsafe
+                # keeps a single long-lived loop alive so ExecutionEngine's
+                # cached per-symbol asyncio.Locks remain valid across signals.
+                result = run_sync(engine.on_signal(
                     symbol      = asset,
                     signal      = signal,
                     entry_price = price,
@@ -490,7 +554,7 @@ class BotEngineMixin:
                     sl_price    = sl_price,
                     leverage    = leverage,
                     source      = source,
-                )
+                ))
                 logger.info("LiveExec %s %s → %s  sl=%s tp=%s  %s",
                             signal, asset, result.action, sl_price, tp_price,
                             result.reason)
@@ -524,12 +588,41 @@ class BotEngineMixin:
             cache[key] = self.bridge.get_prices(symbol=symbol, interval=interval, limit=limit)
         return cache[key]
 
+    def _row_for(self, cache, asset, interval, df, at_time):
+        """Return the iloc position of the last CLOSED bar of *df* as of *at_time*.
+
+        Used for historical (timestamp-aligned) evaluation. A bar is considered
+        closed when its close-time (Time + interval) is <= *at_time*; aligning on
+        close-time prevents look-ahead bias when a higher-TF bar is still forming
+        relative to the entry-TF moment being evaluated.
+
+        Returns -1 if no bar has closed yet at *at_time*. The per-interval
+        close-time array is memoised in *cache* so it is built once per symbol/TF
+        rather than on every bar of the historical walk.
+        """
+        ckey = ("__ctime__", asset, interval)
+        ctime = cache.get(ckey)
+        if ctime is None or len(ctime) != len(df):
+            ctime = (df["Time"] + interval_to_timedelta(interval)).to_numpy()
+            cache[ckey] = ctime
+        pos = int(np.searchsorted(ctime, np.datetime64(at_time), side="right")) - 1
+        return pos
+
     # ─────────────────────────────────────────────────────────────────────────
     # Core sentiment scorer — returns 7-tuple
     # (score, bull_count, opp_count, directional_rules, strength_confirmed, final_bull, final_bear)
     # ─────────────────────────────────────────────────────────────────────────
     def get_sentiment_score(self, asset, enforce_tf=None, context_tf=None,
-                            cache=None, respect_live=False, rules_snap=None):
+                            cache=None, respect_live=False, rules_snap=None,
+                            at_time=None):
+        """Score *asset* against the directional rules.
+
+        When *at_time* is None (default) each rule reads the latest forming
+        (live) or last-closed candle exactly as the live waterfall/scanner do —
+        unchanged behaviour. When *at_time* is a timestamp, each rule instead
+        reads the bar that was last closed at that moment (per-TF, close-time
+        aligned), enabling historical evaluation for find_last_entry.
+        """
         if cache is None:
             cache = {}
 
@@ -592,8 +685,18 @@ class BotEngineMixin:
 
             # Live-enabled rules read the forming candle (iloc[-1]);
             # all others use the last closed candle (iloc[-2]).
-            use_live_candle = (respect_live and rule.live == 1)
-            cur    = df[col].iloc[-1 if use_live_candle else -2]
+            # Historical mode (at_time set) instead reads the bar last closed
+            # at that moment, aligned per-TF on close-time.
+            if at_time is None:
+                use_live_candle = (respect_live and rule.live == 1)
+                cur = df[col].iloc[-1 if use_live_candle else -2]
+            else:
+                pos = self._row_for(cache, asset, use_tf, df, at_time)
+                if pos < 0:
+                    continue  # this TF has no closed bar yet at at_time
+                cur = df[col].iloc[pos]
+                if pd.isna(cur):
+                    continue  # indicator not warmed up at this point
             _val_str = rule.val
             target = float(_val_str) if _val_str.strip() else 0.0
             op     = rule.op
@@ -656,7 +759,8 @@ class BotEngineMixin:
     # Gate rule evaluator — returns (gate_pass_bull, gate_pass_bear).
     # Rules with direction="BULL" only block bull; "BEAR" only bear; "BOTH" blocks both.
     # ─────────────────────────────────────────────────────────────────────────
-    def _check_gate_rules(self, asset, entry_tf, cache, gate_rules_snap=None):
+    def _check_gate_rules(self, asset, entry_tf, cache, gate_rules_snap=None,
+                          at_time=None):
         bull_results = []
         bear_results = []
 
@@ -681,7 +785,15 @@ class BotEngineMixin:
             df, col = IndicatorFactory.add_indicators(df, rule.ind, rule.params)
             cache[(asset, use_tf)] = df
 
-            cur    = df[col].iloc[-2]
+            if at_time is None:
+                cur = df[col].iloc[-2]
+            else:
+                pos = self._row_for(cache, asset, use_tf, df, at_time)
+                if pos < 0:
+                    continue  # no closed bar yet at at_time
+                cur = df[col].iloc[pos]
+                if pd.isna(cur):
+                    continue
             _val_str = rule.val
             target = float(_val_str) if _val_str.strip() else 0.0
             op     = rule.op
@@ -692,6 +804,287 @@ class BotEngineMixin:
                 bear_results.append((condition_met, logic_op))
 
         return _or_chain(bull_results), _or_chain(bear_results)
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Verdict decision — shared by the live snapshot scan (_classify) and the
+    # historical entry search (find_last_entry) so the two never drift.
+    # ─────────────────────────────────────────────────────────────────────────
+    @staticmethod
+    def _decide_verdict(*, entry_mode, trigger, filter_op, filter_val,
+                        mtf_score, stf_score, directional_rules,
+                        strength_confirmed, final_bull, final_bear,
+                        gate_pass_bull, gate_pass_bear):
+        """Map a fully-scored bar to "BULL" / "BEAR" / "NEUTRAL".
+
+        Identical decision block to the live Scanner (_scanner_worker), minus the
+        cross-run state machine. NEUTRAL is the catch-all when neither a bull nor
+        a bear entry condition is fully satisfied.
+        """
+        adx_ok = (strength_confirmed is not False)
+
+        filter_pass_bull = filter_pass_bear = True
+        if filter_op == ">":
+            filter_pass_bull = stf_score >  filter_val
+            filter_pass_bear = stf_score < -filter_val
+        elif filter_op == "<":
+            filter_pass_bull = stf_score <  filter_val
+            filter_pass_bear = stf_score > -filter_val
+
+        if entry_mode == "MTF Sentiment Crossover":
+            wants_bull = (mtf_score >= trigger and adx_ok
+                          and filter_pass_bull and gate_pass_bull)
+            wants_bear = (mtf_score <= -trigger and adx_ok
+                          and filter_pass_bear and gate_pass_bear)
+        else:
+            wants_bull = (directional_rules > 0 and final_bull and adx_ok
+                          and filter_pass_bull and gate_pass_bull)
+            wants_bear = (directional_rules > 0 and final_bear and adx_ok
+                          and filter_pass_bear and gate_pass_bear)
+
+        return "BULL" if wants_bull else "BEAR" if wants_bear else "NEUTRAL"
+
+    def _verdict_at(self, sym, spec, cache, at_time):
+        """Classify *sym* at a single moment (BULL/BEAR/NEUTRAL), or None.
+
+        *at_time* None → live snapshot (latest closed bar); a timestamp →
+        historical, close-time aligned. Returns None when no directional rule
+        could be evaluated (missing data at that moment).
+        """
+        tf = spec["tf"]
+        (mtf_score, _bc, _oc, directional_rules,
+         strength_confirmed, final_bull, final_bear) = self.get_sentiment_score(
+            sym, enforce_tf=None, context_tf=tf, cache=cache,
+            respect_live=False, rules_snap=spec["rules_mtf"], at_time=at_time)
+
+        if directional_rules == 0:
+            return None
+
+        stf_score, *_ = self.get_sentiment_score(
+            sym, enforce_tf=tf, context_tf=tf, cache=cache,
+            respect_live=False, rules_snap=spec["rules_stf"], at_time=at_time)
+
+        gate_pass_bull, gate_pass_bear = self._check_gate_rules(
+            sym, tf, cache, gate_rules_snap=spec["gate_rules_snap"], at_time=at_time)
+
+        verdict = self._decide_verdict(
+            entry_mode=spec["entry_mode"], trigger=spec["trigger"],
+            filter_op=spec["filter_op"], filter_val=spec["filter_val"],
+            mtf_score=mtf_score, stf_score=stf_score,
+            directional_rules=directional_rules,
+            strength_confirmed=strength_confirmed,
+            final_bull=final_bull, final_bear=final_bear,
+            gate_pass_bull=gate_pass_bull, gate_pass_bear=gate_pass_bear)
+        return verdict, round(float(mtf_score), 2), round(float(stf_score), 2)
+
+    def find_last_entry(self, sym, spec, cache, lookback_bars):
+        """Find the most recent BULL/BEAR *entry* (a flip) for *sym*.
+
+        Walks the entry-TF closed bars backward (up to *lookback_bars*) and
+        returns the most recent bar where the verdict changed INTO a directional
+        state (crossover semantics). Returns None if no flip is found in the
+        window, or if data is insufficient.
+
+        Returned dict: {last_entry_dir, last_entry_date, last_entry_price,
+        bars_ago}.
+        """
+        tf = spec["tf"]
+        df = cache.get((sym, tf))
+        if df is None or df.empty or len(df) < 3:
+            return None
+
+        ctime = (df["Time"] + interval_to_timedelta(tf)).to_numpy()
+        n = len(df)
+        last_closed = n - 2                       # iloc[-1] is the forming bar
+        i_start = max(1, last_closed - int(lookback_bars) + 1)
+
+        # Walk downward: at each step compare verdict[i] (next_v) with
+        # verdict[i-1] (cur_v). A flip into a directional state at bar i is the
+        # entry. Early-exit on the first (most recent) one found.
+        nv = self._verdict_at(sym, spec, cache, pd.Timestamp(ctime[last_closed]))
+        next_v = nv[0] if nv else None
+
+        i = last_closed
+        while i > i_start:
+            cv = self._verdict_at(sym, spec, cache, pd.Timestamp(ctime[i - 1]))
+            cur_v = cv[0] if cv else None
+            if next_v in ("BULL", "BEAR") and next_v != cur_v:
+                t_i = pd.Timestamp(df["Time"].iloc[i])
+                return {
+                    "last_entry_dir":   next_v,
+                    "last_entry_date":  t_i.strftime("%Y-%m-%d %H:%M"),
+                    "last_entry_price": round(float(df["Close"].iloc[i]), 4),
+                    "bars_ago":         last_closed - i,
+                }
+            next_v = cur_v
+            i -= 1
+        return None
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Index-wide Strategy Breadth — evaluate ONE strategy across EVERY symbol of
+    # an index universe (stateless snapshot) and return an aggregate breadth %.
+    #
+    # Each symbol is classified BULL / BEAR / NEUTRAL using the exact same
+    # decision block as the live Scanner (_scanner_worker), minus the cross-run
+    # state machine (no can_fire / IN_BULL persistence). Symbols whose data
+    # cannot be fetched are reported as ERROR and excluded from the breadth %.
+    #
+    #     breadth_pct = (n_bull - n_bear) / (n_bull + n_bear + n_neutral) * 100
+    #                   ∈ [-100, +100]
+    # ─────────────────────────────────────────────────────────────────────────
+    def run_index_strategy_breadth(self, universe, strategy_name, context_tf,
+                                   progress_cb=None, should_cancel=None,
+                                   max_workers=8,
+                                   lookback_bars=DEFAULT_BREADTH_LOOKBACK):
+        """Run *strategy_name* over every symbol in *universe* at *context_tf*.
+
+        Parameters
+        ----------
+        universe : list[str]
+            Ticker symbols (e.g. yfinance-compatible S&P 500 components).
+        strategy_name : str
+            Stem of a saved strategy JSON in the project directory.
+        context_tf : str
+            Bybit-style interval used as the evaluation context (e.g. "D").
+        progress_cb : callable(done:int, total:int) | None
+            Called from worker threads after each symbol completes.
+        should_cancel : callable() -> bool | None
+            Polled before each symbol; truthy aborts remaining work.
+        max_workers : int
+            Thread-pool width for the I/O-bound per-symbol evaluation.
+        lookback_bars : int
+            Closed-bar depth (after indicator warm-up) of the historical
+            "last entry" search per symbol.
+
+        Returns
+        -------
+        dict
+            Keys: breadth_pct, n_bull, n_bear, n_neutral, n_error, total,
+                  per_symbol (list of {symbol, verdict, mtf, stf,
+                  last_entry_dir, last_entry_date, last_entry_price,
+                  bars_ago}), strategy, tf.
+
+        Raises
+        ------
+        ValueError
+            If the strategy file is missing/unreadable or the universe is empty.
+        """
+        import json as _json
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from pathlib import Path as _Path
+
+        if not universe:
+            raise ValueError("Index universe is empty — nothing to scan.")
+
+        strat_path = _Path(__file__).parent / f"{strategy_name}.json"
+        try:
+            strat_data = _json.loads(strat_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(
+                f"Could not load strategy '{strategy_name}': {exc}"
+            ) from exc
+
+        # _parse_strategy_config needs a fetch_candles value for its (unused
+        # here) fetch_requests set; get_sentiment_score does its own fetching
+        # with WARMUP_CANDLES, so the exact value is irrelevant.
+        cfg = _parse_strategy_config(strat_data, WARMUP_CANDLES, [])
+
+        tf        = str(context_tf)
+        scope_tag = "TF1" if tf == cfg["tf1"] else "TF2"
+        rules_mtf, rules_stf = _scope_filter(cfg["rules_snap"], scope_tag)
+        spec = {
+            "tf":              tf,
+            "trigger":         cfg["trigger_tf1"]    if scope_tag == "TF1" else cfg["trigger_tf2"],
+            "filter_op":       cfg["filter_tf1_op"]  if scope_tag == "TF1" else cfg["filter_tf2_op"],
+            "filter_val":      cfg["filter_tf1_val"] if scope_tag == "TF1" else cfg["filter_tf2_val"],
+            "entry_mode":      cfg["entry_mode"],
+            "rules_mtf":       rules_mtf,
+            "rules_stf":       rules_stf,
+            "gate_rules_snap": cfg["gate_rules_snap"],
+        }
+
+        # All timeframes the strategy touches — pre-loaded once per symbol from
+        # the persistent incremental candle cache (deep history fetched once,
+        # then only new bars are topped up on subsequent scans).
+        needed_tfs = {tf}
+        needed_tfs.update(r.tf for r in cfg["rules_snap"] if r.active == 1)
+        needed_tfs.update(r.tf for r in cfg["gate_rules_snap"] if r.active == 1)
+
+        candle_cache = CandleCache(self.bridge)
+
+        def _classify(sym):
+            # Pre-load deep candles for every TF into a shared per-symbol cache;
+            # both the live snapshot and the historical walk read from it.
+            cache: dict = {}
+            for ntf in needed_tfs:
+                cache[(sym, ntf)] = candle_cache.get_candles(sym, ntf, lookback_bars)
+
+            empty = {"last_entry_dir": "", "last_entry_date": "",
+                     "last_entry_price": 0.0, "bars_ago": None}
+
+            snap = self._verdict_at(sym, spec, cache, at_time=None)
+            if snap is None:
+                # No directional rule could be evaluated → data fetch failed.
+                return {"symbol": sym, "verdict": "ERROR",
+                        "mtf": 0.0, "stf": 0.0, **empty}
+
+            verdict, mtf, stf = snap
+            last_entry = self.find_last_entry(sym, spec, cache, lookback_bars) or empty
+            return {"symbol": sym, "verdict": verdict,
+                    "mtf": mtf, "stf": stf, **last_entry}
+
+        per_symbol: list = []
+        counts = {"BULL": 0, "BEAR": 0, "NEUTRAL": 0, "ERROR": 0}
+        total     = len(universe)
+        completed = 0
+
+        ex = ThreadPoolExecutor(max_workers=max_workers)
+        try:
+            futures = {ex.submit(_classify, s): s for s in universe}
+            for fut in as_completed(futures):
+                sym = futures[fut]
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    logger.warning("Index breadth: %s failed: %s", sym, exc)
+                    res = {"symbol": sym, "verdict": "ERROR", "mtf": 0.0, "stf": 0.0,
+                           "last_entry_dir": "", "last_entry_date": "",
+                           "last_entry_price": 0.0, "bars_ago": None}
+                per_symbol.append(res)
+                counts[res["verdict"]] += 1
+                completed += 1
+                if progress_cb is not None:
+                    try:
+                        progress_cb(completed, total)
+                    except Exception:
+                        pass
+                if should_cancel is not None and should_cancel():
+                    # cancel_futures drops not-yet-started work instead of the
+                    # default shutdown() which would block on all 500 symbols.
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    break
+        finally:
+            # wait=True so no in-flight worker touches the candle-cache
+            # connection after we close it. cancel_futures (above) already
+            # dropped not-yet-started work, so this only joins the running few.
+            ex.shutdown(wait=True)
+            candle_cache.close()
+
+        n_classified = counts["BULL"] + counts["BEAR"] + counts["NEUTRAL"]
+        breadth_pct = ((counts["BULL"] - counts["BEAR"]) / n_classified * 100
+                       if n_classified else 0.0)
+
+        per_symbol.sort(key=lambda r: r["mtf"], reverse=True)
+        return {
+            "breadth_pct": round(breadth_pct, 1),
+            "n_bull":      counts["BULL"],
+            "n_bear":      counts["BEAR"],
+            "n_neutral":   counts["NEUTRAL"],
+            "n_error":     counts["ERROR"],
+            "total":       total,
+            "per_symbol":  per_symbol,
+            "strategy":    strategy_name,
+            "tf":          tf,
+        }
 
     # ─────────────────────────────────────────────────────────────────────────
     # MTF Behavior Rules — count threshold crossings in a lookback window.
@@ -845,7 +1238,7 @@ class BotEngineMixin:
         assets = self.get_asset_list()
         if not self.rules_list or not assets:
             self._waterfall_running = False
-            self.after(0, self._waterfall_done, "", {}, {}, None, None, None, None, None, None)
+            self.run_btn.configure(state="normal", text="CHECK LIVE SENTIMENT")
             return
 
         try:
@@ -1003,6 +1396,12 @@ class BotEngineMixin:
         gate_rules_snap = snap["gate_rules_snap"]
 
         # ── Fetch (with progress feedback) ───────────────────────────────────
+        bus            = snap["_bus"]
+        initial_state  = snap["_initial_state"]
+        b_fire         = dict(initial_state.bull_can_fire)
+        r_fire         = dict(initial_state.bear_can_fire)
+        _scored_cache: dict = {}   # (asset, tf) → scored df, for MTF behavior rules
+
         bus.publish(WaterfallProgressEvent(
             message=f"⏳ Fetching {len(fetch_requests)} data streams for "
                     f"{len(assets)} asset(s)..."))
@@ -1017,11 +1416,6 @@ class BotEngineMixin:
             message=f"⏳ Calculating signals for {len(assets)} asset(s)..."))
 
         # ── Per-asset / per-TF processing ────────────────────────────────────
-        bus            = snap["_bus"]
-        initial_state  = snap["_initial_state"]
-        b_fire         = dict(initial_state.bull_can_fire)
-        r_fire         = dict(initial_state.bear_can_fire)
-        _scored_cache: dict = {}   # (asset, tf) → scored df, for MTF behavior rules
 
         final_status_parts = []
         a_states       = dict(initial_state.asset_states)
@@ -1741,7 +2135,7 @@ class BotEngineMixin:
             is_paper     = getattr(self, "_paper_mode", False) and paper_client is not None
 
             if is_paper:
-                result    = paper_client.get_positions(symbol=symbol)
+                result    = run_sync(paper_client.get_positions(symbol=symbol))
                 positions = result.positions if result.success else []
                 if not positions:
                     df = _pd.DataFrame()
@@ -2691,11 +3085,22 @@ class BotEngineMixin:
                 _df_price = data_cache.get((sym, tf))
                 if _df_price is not None and not _df_price.empty and len(_df_price) >= 2:
                     price_val = float(_df_price["Close"].iloc[-1])
-                    target_time = datetime.now(ZoneInfo("Europe/Athens")).replace(tzinfo=None) - timedelta(hours=24)
-                    diffs = (_df_price["Time"] - target_time).abs()
-                    ref_price = float(_df_price["Close"].iloc[diffs.idxmin()])
-                    if ref_price != 0:
-                        day_change = (price_val - ref_price) / ref_price * 100
+                    if _is_crypto_symbol(sym):
+                        # Crypto trades 24/7 → rolling 24-hour change.
+                        target_time = datetime.now(ZoneInfo("Europe/Athens")).replace(tzinfo=None) - timedelta(hours=24)
+                        diffs = (_df_price["Time"] - target_time).abs()
+                        ref_price = float(_df_price["Close"].iloc[diffs.idxmin()])
+                        if ref_price != 0:
+                            day_change = (price_val - ref_price) / ref_price * 100
+                    else:
+                        # Stocks → change from the open of the most recent
+                        # session (the first bar sharing the last bar's date).
+                        last_date = _df_price["Time"].iloc[-1].date()
+                        same_day  = _df_price[_df_price["Time"].dt.date == last_date]
+                        if not same_day.empty:
+                            day_open = float(same_day["Open"].iloc[0])
+                            if day_open != 0:
+                                day_change = (price_val - day_open) / day_open * 100
             except Exception:
                 pass
 

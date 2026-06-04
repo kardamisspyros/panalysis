@@ -24,7 +24,12 @@ Integration (multi-page Streamlit app):
     with the host app's page config, then call main() from your page file.
 """
 
+import json
 import math
+import os
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -33,6 +38,9 @@ import streamlit as st
 
 from constants import COLOR_BEAR, COLOR_BULL
 from data_bridge import BybitBridge
+
+_PNF_JSON_PATH = Path(__file__).parent / "pnf_signal.json"
+_PNF_JSON_TMP  = Path(__file__).parent / "pnf_signal_temp.json"
 
 # ─── Theme constants — mirror the bot's dark palette exactly ─────────────────
 _BG_APP  = "#0d0d1a"   # plot/paper background
@@ -157,16 +165,38 @@ class PnFEngine:
         ltp = float(df["Close"].iloc[-1])
         return max(ltp * pct / 100.0, 1e-10)
 
-    # ── Price quantisation ────────────────────────────────────────────────────
+    # ── Price quantisation — Absolute Grid Alignment ──────────────────────────
+    # Box levels are strict multiples of box_size measured from zero
+    # ({..., -2·bs, -bs, 0, bs, 2·bs, ...}).  Directional snapping ensures a
+    # box is only emitted when the price *fully crosses* the next grid multiple.
 
     @staticmethod
-    def _snap(price: float, box_size: float) -> float:
+    def _snap_high(price: float, box_size: float) -> float:
         """
-        Floor-quantise `price` to the nearest box boundary.
+        FLOOR-quantise — use for HIGHS / bullish moves.
 
-        round(..., 10) is applied before floor() to correct floating-point
-        representation errors that would cause an exact multiple like
-        163.000000000001 to floor incorrectly down to 162.
+        Returns the highest grid level the price has actually reached going UP.
+        If high = 75.5 with bs = 3.0 → 75.0 (78.0 was NOT reached).
+
+        round(..., 10) before floor() corrects float-repr errors that would
+        cause an exact multiple like 75.000000000001 to floor down to 72.
+        """
+        return math.floor(round(price / box_size, 10)) * box_size
+
+    @staticmethod
+    def _snap_low(price: float, box_size: float) -> float:
+        """
+        FLOOR-quantise — use for LOWS / bearish moves.
+
+        Returns the lower boundary of the box the price is currently in going DOWN.
+        If low = 64.5 with bs = 3.0 → 63.0 (the [63, 66) box was entered).
+
+        Symmetric with _snap_high: both use floor so the box level represents
+        the boundary of the box the price was actually IN, matching the
+        traditional P&F convention used by StockCharts, TradingView, etc.
+
+        round(..., 10) before floor() corrects float-repr errors that would
+        cause an exact multiple like 63.000000000001 to floor down to 60.
         """
         return math.floor(round(price / box_size, 10)) * box_size
 
@@ -206,7 +236,9 @@ class PnFEngine:
             return _empty_result()
 
         box_size  = self.get_box_size(df)
-        snap      = lambda p: PnFEngine._snap(p, box_size)
+        # Absolute Grid Alignment: directional snaps to strict box_size multiples.
+        snap_high = lambda p: PnFEngine._snap_high(p, box_size)   # floor — UP moves
+        snap_low  = lambda p: PnFEngine._snap_low(p, box_size)    # ceil  — DOWN moves
         rev       = self.reversal
 
         highs     = df["High"].values.astype(float)
@@ -291,11 +323,17 @@ class PnFEngine:
             seg_open_idx.append(_cur[0])
 
         # ── Initialise from first candle ──────────────────────────────────────
+        # h0 = floor(high / bs)*bs — highest box the high was in going up.
+        # l0 = floor(low  / bs)*bs — lowest  box the low  was in going down.
+        # The first X column starts one box ABOVE l0 so it opens at the first
+        # level the price genuinely "broke out" into, matching the traditional
+        # P&F initialization convention.
         if use_close:
-            h0 = l0 = snap(closes[0])
+            h0 = snap_high(closes[0])
+            l0 = snap_low(closes[0])
         else:
-            h0 = snap(highs[0])
-            l0 = snap(lows[0])
+            h0 = snap_high(highs[0])
+            l0 = snap_low(lows[0])
 
         if h0 > l0:
             # First candle has a tradeable range — X column starts one box above
@@ -305,14 +343,18 @@ class PnFEngine:
             # Flat or Close-mode opening candle — seed a single-box X column.
             open_x(h0, h0)
 
-        # ── Main processing loop (math unchanged) ─────────────────────────────
+        # ── Main processing loop ──────────────────────────────────────────────
+        # Per-candle snapping uses the SAME box_size for both directions —
+        # the directional helper just picks floor vs ceil.  If a future engine
+        # variant computes box_size per-bar, pass the per-bar value here.
         for i in range(1, len(highs)):
             _cur[0] = i
             if use_close:
-                hs = ls = snap(closes[i])
+                hs = snap_high(closes[i])   # X-extension test against close
+                ls = snap_low(closes[i])    # O-extension test against close
             else:
-                hs = snap(highs[i])
-                ls = snap(lows[i])
+                hs = snap_high(highs[i])
+                ls = snap_low(lows[i])
 
             if col_type == "X":
                 # Step 1: try to extend the X column upward
@@ -439,9 +481,38 @@ class PnFEngine:
         #    coordinate arrays for Layer 2 to render.
         patterns = self._detect_patterns(final_columns, box_size)
 
+        # 6. Reversal price of the ACTIVE column — the exact box level the price
+        #    must reach to open a NEW column in the opposite direction. Derived
+        #    from the same loop variables (col_type / col_top / col_bottom,
+        #    box_size, rev) that drove the reversal tests above, so it is always
+        #    consistent with the engine's behaviour. Covers X and O, any
+        #    box_method, rev==1, and single-box active columns.
+        # next_box_price: the level price must reach in the SAME direction as the
+        # active column to print one more box (column continuation), exactly one
+        # box_size beyond the current extreme. Complements reversal_price (the
+        # opposite-direction move).
+        if col_type == "X":
+            reversal_price = round(col_top - rev * box_size, 10)
+            reversal_dir   = "down"
+            active_extreme = col_top
+            next_box_price = round(col_top + box_size, 10)
+            next_box_dir   = "up"
+        else:
+            reversal_price = round(col_bottom + rev * box_size, 10)
+            reversal_dir   = "up"
+            active_extreme = col_bottom
+            next_box_price = round(col_bottom - box_size, 10)
+            next_box_dir   = "down"
+
         return {
             "box_size":          box_size,
             "reversal":          self.reversal,
+            "reversal_price":    reversal_price,
+            "reversal_dir":      reversal_dir,
+            "next_box_price":    next_box_price,
+            "next_box_dir":      next_box_dir,
+            "active_col_type":   col_type,
+            "active_extreme":    active_extreme,
             "columns":           final_columns,
             "bull_x":            bull_x,
             "bull_y":            bull_y,
@@ -522,11 +593,22 @@ class PnFEngine:
         def cn(idx: int) -> int:
             return columns[idx]["col"]
 
+        # Deduplication guard: same (col_num, label) must not appear twice.
+        seen_patterns: set = set()
+
         def emit_bull(idx: int, price: float, label: str) -> None:
+            key = (cn(idx), label)
+            if key in seen_patterns:
+                return
+            seen_patterns.add(key)
             markers_x.append(cn(idx)); markers_y.append(price)
             labels.append(label);      colors.append(COLOR_BULL)
 
         def emit_bear(idx: int, price: float, label: str) -> None:
+            key = (cn(idx), label)
+            if key in seen_patterns:
+                return
+            seen_patterns.add(key)
             markers_x.append(cn(idx)); markers_y.append(price)
             labels.append(label);      colors.append(COLOR_BEAR)
 
@@ -664,6 +746,17 @@ class PnFEngine:
             columns, box_size,
             markers_x, markers_y, labels, colors, trendlines,
         )
+
+        # Stable sort by (col_num, label) — prevents UI flickering caused by
+        # non-deterministic set iteration order across Python runs/renders.
+        if markers_x:
+            combined = sorted(
+                zip(markers_x, markers_y, labels, colors),
+                key=lambda t: (t[0], t[2]),
+            )
+            markers_x, markers_y, labels, colors = (
+                list(col) for col in zip(*combined)
+            )
 
         return {
             "pattern_markers_x": markers_x,
@@ -829,6 +922,12 @@ def _empty_result() -> dict:
     return {
         "box_size":          0.0,
         "reversal":          3,
+        "reversal_price":    None,
+        "reversal_dir":      None,
+        "next_box_price":    None,
+        "next_box_dir":      None,
+        "active_col_type":   None,
+        "active_extreme":    None,
         "columns":           [],
         "bull_x":            [],
         "bull_y":            [],
@@ -836,12 +935,201 @@ def _empty_result() -> dict:
         "bear_y":            [],
         "col_last_idx":      [],
         "timestamps":        [],
+        "active_col_num":    -1,
+        "hist_bull_x":       [],
+        "hist_bull_y":       [],
+        "hist_bear_x":       [],
+        "hist_bear_y":       [],
+        "act_bull_x":        [],
+        "act_bull_y":        [],
+        "act_bear_x":        [],
+        "act_bear_y":        [],
         "pattern_markers_x": [],
         "pattern_markers_y": [],
         "pattern_labels":    [],
         "pattern_colors":    [],
         "trendlines":        [],
     }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  LAYER 2b — MATPLOTLIB BLIT ENGINE  (desktop CustomTkinter embedding)
+#  Import with:  from pnf_chart import PnFBlitManager
+# ══════════════════════════════════════════════════════════════════════════════
+
+class PnFBlitManager:
+    """
+    Blitting state machine for the desktop Matplotlib P&F canvas.
+
+    Fast path — live ticks (no clf, no axis rebuild):
+        ``blit_live()`` restores the cached static background, calls
+        ``set_offsets()`` on the two active-column scatter artists, draws them
+        with ``ax.draw_artist()``, then pushes only the axes bounding box to
+        the screen with ``canvas.blit()``.  A full ``canvas.draw_idle()``
+        (which re-rasterises every X/O math-text marker on the chart) is only
+        needed when the buffer is stale.
+
+    LOD path — pan / zoom interactions:
+        ``hide_annotations()`` suppresses the Y-axis major gridlines and any
+        registered text/annotation artists at interaction start, cutting the
+        per-frame rasterisation cost.  ``show_annotations()`` restores them on
+        mouse release.
+
+    Resize safety:
+        A ``draw_event`` hook marks the buffer stale on any external
+        ``canvas.draw()`` (e.g. window resize, OS-driven repaint).
+        ``capture_background()`` explicitly disconnects the hook, performs a
+        clean hide → draw → copy → show → blit sequence, then reconnects —
+        preventing recursive draw calls.
+    """
+
+    def __init__(self, ax: "object", canvas: "object") -> None:
+        self._ax              = ax
+        self._canvas          = canvas
+        self._bg: "object | None"     = None
+        self._scat_bull: "object | None" = None
+        self._scat_bear: "object | None" = None
+        self._text_artists: list       = []
+        self._dynamic: list            = []   # per-tick artists (reversal line + label)
+        self._cid_draw = canvas.mpl_connect("draw_event", self._on_draw)
+
+    # ── Setup / teardown ──────────────────────────────────────────────────────
+
+    def setup(
+        self,
+        scat_bull: "object",
+        scat_bear: "object",
+        text_artists: "list | None" = None,
+        dynamic_artists: "list | None" = None,
+    ) -> None:
+        """Register active-column scatter artists and optional text/annotation objects.
+
+        *dynamic_artists* are extra per-tick artists (e.g. the reversal line and
+        its price label) that change with the active column. They are excluded
+        from the cached background and redrawn on top each blit, exactly like the
+        active-column scatters.
+        """
+        self._scat_bull    = scat_bull
+        self._scat_bear    = scat_bear
+        self._text_artists = list(text_artists or [])
+        self._dynamic      = list(dynamic_artists or [])
+        self._bg           = None
+
+    def invalidate(self) -> None:
+        """Mark the background buffer stale."""
+        self._bg = None
+
+    def disconnect(self) -> None:
+        """Unbind the draw_event hook. Call before replacing the figure."""
+        try:
+            self._canvas.mpl_disconnect(self._cid_draw)
+        except Exception:
+            pass
+
+    # ── Background capture ────────────────────────────────────────────────────
+
+    def capture_background(self) -> None:
+        """
+        Capture a clean background buffer (without the active-column scatters).
+
+        Sequence:
+        1. Disconnect draw_event hook to prevent recursion.
+        2. Hide active scatters so the background is clean.
+        3. ``canvas.draw()`` — synchronous full render.
+        4. ``copy_from_bbox(ax.bbox)`` — RGBA pixel buffer saved.
+        5. Show scatters, blit them on top — screen shows complete chart.
+        6. Reconnect hook.
+        """
+        if self._scat_bull is None:
+            return
+        try:
+            self._canvas.mpl_disconnect(self._cid_draw)
+            self._scat_bull.set_visible(False)
+            self._scat_bear.set_visible(False)
+            for art in self._dynamic:
+                art.set_visible(False)
+            self._canvas.draw()
+            self._bg = self._canvas.copy_from_bbox(self._ax.bbox)
+            self._scat_bull.set_visible(True)
+            self._scat_bear.set_visible(True)
+            for art in self._dynamic:
+                art.set_visible(True)
+            self._canvas.restore_region(self._bg)
+            self._ax.draw_artist(self._scat_bull)
+            self._ax.draw_artist(self._scat_bear)
+            for art in self._dynamic:
+                self._ax.draw_artist(art)
+            self._canvas.blit(self._ax.bbox)
+        except Exception:
+            self._bg = None
+        finally:
+            self._cid_draw = self._canvas.mpl_connect("draw_event", self._on_draw)
+
+    def _on_draw(self, event: "object") -> None:
+        """Mark buffer stale on any external canvas.draw() (e.g. resize)."""
+        if event is not None and getattr(event, "canvas", None) is not self._canvas:
+            return
+        self._bg = None
+
+    # ── Fast live-tick blit ────────────────────────────────────────────────────
+
+    def blit_live(
+        self,
+        bull_offsets: "object",   # np.ndarray shape (N, 2): col_x, price_y
+        bear_offsets: "object",   # np.ndarray shape (N, 2)
+    ) -> None:
+        """
+        Update the active column without a full redraw.
+        Falls back to ``canvas.draw_idle()`` when the buffer is stale.
+        """
+        if self._bg is None or self._scat_bull is None:
+            self._canvas.draw_idle()
+            return
+        try:
+            self._canvas.restore_region(self._bg)
+            self._scat_bull.set_offsets(bull_offsets)
+            self._scat_bear.set_offsets(bear_offsets)
+            self._ax.draw_artist(self._scat_bull)
+            self._ax.draw_artist(self._scat_bear)
+            # Reversal line + label change with the active column — redraw on top.
+            for art in self._dynamic:
+                self._ax.draw_artist(art)
+            self._canvas.blit(self._ax.bbox)
+            self._canvas.flush_events()
+        except Exception:
+            self._bg = None
+            self._canvas.draw_idle()
+
+    # ── LOD culling (pan / zoom) ───────────────────────────────────────────────
+
+    def hide_annotations(self) -> None:
+        """
+        LOD: suppress Y-axis major gridlines and any registered text artists
+        at pan/scroll start.  Eliminates the most expensive rasterisation
+        elements during the continuous-motion phase.
+        """
+        try:
+            self._ax.yaxis.grid(False)
+        except Exception:
+            pass
+        for art in self._text_artists:
+            try:
+                art.set_visible(False)
+            except Exception:
+                pass
+
+    def show_annotations(self) -> None:
+        """LOD restore: re-enable gridlines and text artists at interaction end."""
+        try:
+            self._ax.yaxis.grid(True, color="#dddddd", linewidth=0.5, linestyle="-")
+        except Exception:
+            pass
+        for art in self._text_artists:
+            try:
+                art.set_visible(True)
+            except Exception:
+                pass
+        self._bg = None   # background is now stale; will be recaptured explicitly
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -903,7 +1191,7 @@ def build_pnf_figure(result: dict, title: str = "",
     ----------
     result : dict returned by PnFEngine.build()
     title  : optional string shown in the top-left of the chart
-    show_boxes : draw vertical column gridlines if True
+    show_boxes : deprecated — grid is always visible; parameter kept for API compatibility
     selected_pattern_groups : list of group labels (see PATTERN_GROUPS)
         whose member signals should be plotted as markers / trendlines.
         None ⇒ all groups visible.  Empty list ⇒ no pattern overlays.
@@ -926,17 +1214,20 @@ def build_pnf_figure(result: dict, title: str = "",
 
     fig = go.Figure()
 
-    # ── X markers (bullish columns) — WebGL to avoid SVG DOM overload ─────────
+    # ── X markers (bullish columns) — symbol glyphs sized to fit cells ────────
+    # symbol="x-thin" draws a compact ✗-shape centred on (col, price); pixel
+    # size 16 keeps it inside the 1×box_size square enforced by scaleanchor
+    # even at the default 50-column viewport (~24 px per cell).
     if bull_x:
         fig.add_trace(go.Scattergl(
             x=bull_x,
             y=bull_y,
-            mode="text",
-            text=["X"] * len(bull_x),
-            textfont=dict(
-                family="Arial-Bold",
-                size=24,
-                color=COLOR_BULL,          # #28a745
+            mode="markers",
+            marker=dict(
+                symbol="x-thin",
+                size=16,
+                color=COLOR_BULL,
+                line=dict(width=2.5, color=COLOR_BULL),
             ),
             name="X  (Bull)",
             hovertemplate=(
@@ -947,17 +1238,17 @@ def build_pnf_figure(result: dict, title: str = "",
             ),
         ))
 
-    # ── O markers (bearish columns) — WebGL to avoid SVG DOM overload ─────────
+    # ── O markers (bearish columns) — open-circle glyph inside each cell ──────
     if bear_x:
         fig.add_trace(go.Scattergl(
             x=bear_x,
             y=bear_y,
-            mode="text",
-            text=["O"] * len(bear_x),
-            textfont=dict(
-                family="Arial-Bold",
-                size=24,
-                color=COLOR_BEAR,          # #dc3545
+            mode="markers",
+            marker=dict(
+                symbol="circle-open",
+                size=14,
+                color=COLOR_BEAR,
+                line=dict(width=2.5, color=COLOR_BEAR),
             ),
             name="O  (Bear)",
             hovertemplate=(
@@ -1061,25 +1352,8 @@ def build_pnf_figure(result: dict, title: str = "",
     _viewport = 50 * math.ceil(3.0 / _rev)
     x_range   = [max(0, n_cols - _viewport), n_cols + 1] if n_cols > 0 else None
 
-    # Y-axis dtick — cap at ~50 gridlines to prevent browser freeze.
-    # A multiplier is applied when the total box count exceeds 50.
-    if all_y and box_size > 0:
-        total_boxes = round((max(all_y) - min(all_y)) / box_size) + 1
-        if total_boxes > 50:
-            multiplier  = math.ceil(total_boxes / 50)
-            y_dtick     = multiplier * box_size
-            y_dtick_box = multiplier * box_size
-        else:
-            y_dtick = y_dtick_box = box_size
-    else:
-        y_dtick = y_dtick_box = (box_size if box_size > 0 else None)
-
-    # X-axis dtick — cap at ~100 vertical lines across the full dataset.
-    # dtick=1 is only safe when the column count is small.
-    if show_boxes and n_cols > 0:
-        x_dtick = max(1, math.ceil(n_cols / 100))
-    else:
-        x_dtick = None
+    # Y-axis dtick — one gridline per box so each X/O sits inside a square cell.
+    y_dtick = box_size if box_size > 0 else None
 
     # ── Layout ────────────────────────────────────────────────────────────────
     fig.update_layout(
@@ -1092,6 +1366,7 @@ def build_pnf_figure(result: dict, title: str = "",
         paper_bgcolor=_BG_APP,
         font=dict(color=_FG_TEXT, family="Arial"),
         dragmode="drawline",
+        height=750,
         margin=dict(l=20, r=75, t=52, b=30),
         legend=dict(
             bgcolor=_BG_GRID,
@@ -1107,15 +1382,15 @@ def build_pnf_figure(result: dict, title: str = "",
             line=dict(color="#f0a500", width=2, dash="solid"),
             opacity=0.9,
         ),
-        # X-axis: column indices; vertical grid enabled only in box mode.
-        # tick0=0.5 shifts gridlines to cell boundaries (between columns).
-        # range initialises zoomed to the last 50 columns.
+        # X-axis: column indices; vertical lines at every column boundary
+        # (tick0=0.5, dtick=1) so each marker sits inside a square cell.
+        # Combined with scaleanchor/scaleratio on Y, the cells are always square.
         xaxis=dict(
-            showgrid=show_boxes,
+            showgrid=True,
             gridcolor=_BG_GRID,
             gridwidth=1,
-            dtick=x_dtick,
-            tick0=0.5 if show_boxes else None,
+            dtick=1,
+            tick0=0.5,
             zeroline=False,
             showline=False,
             showticklabels=True,
@@ -1125,21 +1400,21 @@ def build_pnf_figure(result: dict, title: str = "",
         ),
         # Y-axis: price on the right; scaleanchor locks 1 column = 1 box visually
         # so a 45-degree drawn line equals exactly ±1 box_size per column.
-        # tick0 shifts gridlines by 0.5*box_size so they form cells around markers.
+        # tick0=0 aligns tick labels with actual box levels (0, bs, 2bs, ...) so
+        # the axis labels match the X/O marker prices exactly.
         yaxis=dict(
             side="right",
             showgrid=True,
             gridcolor=_BG_GRID,
             gridwidth=1,
             zeroline=False,
-            dtick=y_dtick_box if show_boxes else y_dtick,
-            tick0=0.5 * box_size if box_size > 0 else None,
+            dtick=y_dtick,
+            tick0=0,
             tickfont=dict(color=_FG_TEXT, size=11),
             title=dict(text="Price", font=dict(color=_FG_DIM, size=11)),
             tickformat=".6g",      # auto precision — removes trailing zeros
             scaleanchor="x",
             scaleratio=1.0 / box_size if box_size > 0 else 1.0,
-            constrain="domain",
         ),
     )
 
@@ -1301,32 +1576,20 @@ def main() -> None:
             )
         )
 
-        st.markdown("---")
-
-        show_boxes = st.checkbox(
-            "Show box grid",
-            value=False,
-            help="Draw vertical column lines so each X/O sits inside a visible cell",
-        )
-
-        st.markdown("---")
-        st.markdown(
-            "<p style='color:#e0e0e0;font-size:0.92rem;font-weight:600;"
-            "margin-bottom:6px'>Pattern Recognition</p>",
-            unsafe_allow_html=True,
-        )
-
-        selected_pattern_groups = st.multiselect(
-            "Active pattern families",
-            options=PATTERN_GROUPS,
-            default=PATTERN_GROUPS,
+        price_source = st.radio(
+            "Price source",
+            options=["High/Low", "Close"],
+            index=0,
+            horizontal=True,
             help=(
-                "Each group bundles the matching bullish + bearish variants "
-                "of one of the 16 canonical P&F signals.  Bullish triggers "
-                "render as green up-triangles, bearish as red down-triangles."
+                "High/Low (standard): each candle tests High for extension "
+                "and Low for reversal.  "
+                "Close-only: uses only the closing price — fewer columns, "
+                "smoother signal."
             ),
         )
 
+        st.markdown("---")
         fetch_clicked = st.button("↻  Refresh / Fetch Data", use_container_width=True)
 
     # ── Session-state data cache ──────────────────────────────────────────────
@@ -1362,10 +1625,20 @@ def main() -> None:
         box_method=box_method,
         box_value=box_value,
         reversal=reversal,
+        price_source=price_source,
     )
 
-    with st.spinner("Building P&F columns …"):
-        result = engine.build(df_raw)
+    # Cache the engine result so that changing only the pattern selection
+    # skips the expensive P&F column calculation entirely.
+    _engine_key = (
+        f"pnf_result__{cache_key}__{box_method}__"
+        f"{box_value}__{reversal}__{price_source}"
+    )
+    if fetch_clicked or _engine_key not in st.session_state:
+        with st.spinner("Building P&F columns …"):
+            result = engine.build(df_raw)
+        st.session_state[_engine_key] = result
+    result: dict = st.session_state[_engine_key]
 
     box_size = result["box_size"]
 
@@ -1392,6 +1665,9 @@ def main() -> None:
     c6.metric("Direction",   last_dir)
 
     # ── Chart ─────────────────────────────────────────────────────────────────
+    # Initialise here so the sidebar tally below always has the variable in scope.
+    selected_pattern_groups: list = []
+
     if not result["bull_x"] and not result["bear_x"]:
         st.warning(
             "Not enough price movement to form any P&F columns.  "
@@ -1402,29 +1678,159 @@ def main() -> None:
             f"{selected_symbol}  ·  {selected_interval}  ·  P&F  "
             f"[{box_method.upper()}  rev:{reversal}  box:{box_size:.4g}]"
         )
-        fig = build_pnf_figure(
-            result,
-            title=chart_title,
-            show_boxes=show_boxes,
-            selected_pattern_groups=selected_pattern_groups,
-        )
 
-        st.plotly_chart(
-            fig,
-            use_container_width=True,
-            config={
-                "scrollZoom":     True,
-                "displayModeBar": True,
-                "modeBarButtonsToAdd":    ["drawline", "eraseshape"],
-                "modeBarButtonsToRemove": ["select2d", "lasso2d"],
-                "toImageButtonOptions": {
-                    "format":   "png",
-                    "filename": f"pnf_{selected_symbol}_{selected_interval}",
-                    "width":    1600,
-                    "height":   900,
+        # ── Pattern dropdown next to the viewport ──────────────────────────
+        # 6:1 split — chart takes ~86 % of the row width; pattern selector
+        # sits in the narrow right column as a compact multi-tick dropdown.
+        _chart_col, _pat_col = st.columns([6, 1])
+
+        with _pat_col:
+            st.markdown(
+                "<p style='color:#e0e0e0;font-size:0.82rem;font-weight:600;"
+                "margin-bottom:2px'>Patterns</p>",
+                unsafe_allow_html=True,
+            )
+            selected_pattern_groups = st.multiselect(
+                "_pnf_patterns",
+                options=PATTERN_GROUPS,
+                default=[],
+                label_visibility="collapsed",
+                format_func=lambda x: (
+                    x.split("(")[0].strip().rstrip(" /")
+                ),
+                help=(
+                    "Tick one or more pattern families to overlay entry signals "
+                    "on the chart.  All patterns are off by default.\n\n"
+                    "Bullish signals = green ▲  |  Bearish signals = red ▼"
+                ),
+                key="pnf_pattern_groups",
+            )
+
+        with _chart_col:
+            fig = build_pnf_figure(
+                result,
+                title=chart_title,
+                selected_pattern_groups=selected_pattern_groups,
+            )
+            st.plotly_chart(
+                fig,
+                use_container_width=True,
+                config={
+                    "scrollZoom":     True,
+                    "displayModeBar": True,
+                    "modeBarButtonsToAdd":    ["drawline", "eraseshape"],
+                    "modeBarButtonsToRemove": ["select2d", "lasso2d"],
+                    "toImageButtonOptions": {
+                        "format":   "png",
+                        "filename": f"pnf_{selected_symbol}_{selected_interval}",
+                        "width":    1600,
+                        "height":   900,
+                    },
                 },
-            },
-        )
+            )
+
+    # ── Sidebar: pattern occurrence tally (B) ────────────────────────────────
+    # Rendered AFTER engine.build() so result is available; appears below the
+    # Fetch button in the sidebar (Streamlit preserves insertion order).
+    with st.sidebar:
+        if selected_pattern_groups and result["columns"]:
+            st.markdown("---")
+            st.markdown(
+                "<p style='color:#e0e0e0;font-size:0.92rem;font-weight:600;"
+                "margin-bottom:6px'>Pattern Occurrences</p>",
+                unsafe_allow_html=True,
+            )
+            with st.expander("Signal tally (active groups)", expanded=False):
+                p_labels = result.get("pattern_labels", [])
+                p_colors = result.get("pattern_colors", [])
+                active_set = set(selected_pattern_groups)
+
+                # Count per group, split by direction
+                bull_cnt: Counter = Counter()
+                bear_cnt: Counter = Counter()
+                for lab, col in zip(p_labels, p_colors):
+                    grp = _PATTERN_GROUP_MAP.get(lab)
+                    if grp and grp in active_set:
+                        if col == COLOR_BULL:
+                            bull_cnt[grp] += 1
+                        else:
+                            bear_cnt[grp] += 1
+
+                total_bull = sum(bull_cnt.values())
+                total_bear = sum(bear_cnt.values())
+
+                tc1, tc2 = st.columns(2)
+                tc1.metric("Bullish", total_bull)
+                tc2.metric("Bearish", total_bear)
+
+                if total_bull + total_bear == 0:
+                    st.caption("No signals fired for the active groups.")
+                else:
+                    rows = []
+                    for grp in selected_pattern_groups:
+                        b = bull_cnt.get(grp, 0)
+                        r = bear_cnt.get(grp, 0)
+                        if b + r == 0:
+                            continue
+                        # Shorten label to fit sidebar width
+                        short = grp.split("(")[0].strip()
+                        bull_tag = (
+                            f"<span style='color:#28a745'>▲{b}</span>" if b else ""
+                        )
+                        bear_tag = (
+                            f"<span style='color:#dc3545'>▼{r}</span>" if r else ""
+                        )
+                        rows.append(
+                            f"<small>{short}</small>: {bull_tag} {bear_tag}"
+                        )
+                    st.markdown("<br>".join(rows), unsafe_allow_html=True)
+
+        # ── Sidebar: Export to Engine bridge (A) ─────────────────────────────
+        if result["columns"]:
+            st.markdown("---")
+            st.markdown(
+                "<p style='color:#e0e0e0;font-size:0.92rem;font-weight:600;"
+                "margin-bottom:6px'>Live Engine Bridge</p>",
+                unsafe_allow_html=True,
+            )
+            _exp_dir = "BULL" if result["columns"][-1]["type"] == "X" else "BEAR"
+            _dir_col = "#28a745" if _exp_dir == "BULL" else "#dc3545"
+            st.markdown(
+                f"<small style='color:{_dir_col}'>Current direction: "
+                f"<b>{_exp_dir}</b></small>",
+                unsafe_allow_html=True,
+            )
+            if st.button(
+                "⬆  Export P&F → engine.py filter",
+                use_container_width=True,
+                help=(
+                    "Writes pnf_signal.json so engine.py uses this P&F direction "
+                    "as a trade filter.  The engine treats the file as stale after 1 hour."
+                ),
+            ):
+                try:
+                    _last_price = float(df_raw["Close"].iloc[-1]) if df_raw is not None else 0.0
+                    _payload = {
+                        "symbol":     selected_symbol,
+                        "direction":  _exp_dir,
+                        "timestamp":  datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+                        "valid":      True,
+                        "box_size":   float(box_size),
+                        "active_col": result.get("active_col_num", -1),
+                        "last_price": _last_price,
+                    }
+                    _PNF_JSON_TMP.write_text(
+                        json.dumps(_payload, indent=2), encoding="utf-8"
+                    )
+                    os.replace(str(_PNF_JSON_TMP), str(_PNF_JSON_PATH))
+                    st.success(
+                        f"Engine filter updated ✓  "
+                        f"**{selected_symbol}** → **{_exp_dir}**  "
+                        f"(expires in 1 h)"
+                    )
+                except Exception as _e:
+                    _PNF_JSON_TMP.unlink(missing_ok=True)
+                    st.error(f"Export failed: {_e}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────

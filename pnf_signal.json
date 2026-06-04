@@ -1,0 +1,28 @@
+{
+  "symbol": "GC=F",
+  "interval": "15",
+  "timestamp": "2026-06-03T11:28:10",
+  "direction": "BEAR",
+  "active_patterns": [
+    "Ascending Triple Top",
+    "Bearish Resistance Line Break",
+    "Bearish Sell with Falling Top",
+    "Bearish Support Line Break",
+    "Bearish Triangle Breakdown",
+    "Bullish Buy with Rising Bottom",
+    "Bullish Resistance Line Break",
+    "Bullish Support Line Break",
+    "Bullish Triangle Breakout",
+    "Descending Triple Bottom",
+    "Simple Bearish Sell",
+    "Simple Bullish Buy",
+    "Spread Triple Bottom",
+    "Spread Triple Top",
+    "Triple Bottom Breakdown",
+    "Triple Top Breakout"
+  ],
+  "box_size": 10.0,
+  "active_col": 89,
+  "last_price": 4482.10009765625,
+  "valid": true
+}

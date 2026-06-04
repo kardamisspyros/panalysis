@@ -180,3 +180,85 @@ def test_viewport_scales_with_reversal() -> None:
             "Did you add 'reversal' to the build() result dict and update "
             "build_pnf_figure() to use it?"
         )
+
+
+def test_absolute_grid_alignment() -> None:
+    """
+    Absolute Grid Alignment: every box level must be a strict integer multiple
+    of box_size, regardless of how 'off-grid' the input prices are.
+
+    With box_size=3.0 the legal grid is {..., 60.0, 63.0, 66.0, 69.0, 72.0, ...}.
+    Float-arithmetic noise > 1e-9 from a clean multiple is a regression.
+    """
+    closes = [67.2, 73.8, 64.5, 70.1, 62.0, 68.5, 71.7, 65.9]
+    n = len(closes)
+    df = pd.DataFrame(
+        {
+            "Open":   closes,
+            "High":   closes,
+            "Low":    closes,
+            "Close":  closes,
+            "Volume": [1000] * n,
+            "Time":   pd.date_range("2024-01-01", periods=n, freq="1h"),
+        }
+    )
+    box = 3.0
+    result = PnFEngine(
+        box_method="traditional", box_value=box, reversal=1, price_source="Close"
+    ).build(df)
+
+    all_levels: set[float] = set()
+    for col in result["columns"]:
+        for b in col["boxes"]:
+            all_levels.add(b)
+
+    assert all_levels, "No box levels produced — dataset should generate columns."
+
+    for level in all_levels:
+        ratio   = level / box
+        nearest = round(ratio)
+        assert abs(ratio - nearest) < 1e-9, (
+            f"Level {level!r} is not a strict multiple of box_size={box} "
+            f"(ratio = {ratio}). Absolute grid alignment broken."
+        )
+
+
+def test_grid_aware_directional_snap() -> None:
+    """
+    Snap correctness — both directions use floor (traditional P&F convention):
+
+      - High = 75.5, bs=3 → floor → 75.0  (box [75, 78) is filled; 78.0 is NOT)
+      - Low  = 64.5, bs=3 → floor → 63.0  (box [63, 66) is filled; 60.0 is NOT)
+
+    An O at 63 means "price was in the [63, 66) range" — this IS correct because
+    64.5 is inside [63, 66).  The old ceil-based _snap_low was non-standard: it
+    would emit 66.0, meaning the [66, 69) box, even though price never entered it.
+    """
+    df = pd.DataFrame(
+        {
+            "Open":   [75.0, 75.0],
+            "High":   [75.5, 75.0],     # H=75.5 → floor → 75.0; 78.0 must NOT appear
+            "Low":    [70.0, 64.5],     # L=64.5 → floor → 63.0; 60.0 must NOT appear
+            "Close":  [75.0, 65.0],
+            "Volume": [1000, 1000],
+            "Time":   pd.date_range("2024-01-01", periods=2, freq="1h"),
+        }
+    )
+    result = PnFEngine(
+        box_method="traditional", box_value=3.0, reversal=3, price_source="High/Low"
+    ).build(df)
+
+    all_levels = {b for c in result["columns"] for b in c["boxes"]}
+    assert 78.0 not in all_levels, (
+        "78.0 box was emitted but high=75.5 never reached it — "
+        "snap_high should floor to 75.0 (box [75, 78) is filled, not [78, 81))."
+    )
+    assert 60.0 not in all_levels, (
+        "60.0 box was emitted but low=64.5 never entered the [60, 63) range — "
+        "snap_low should floor to 63.0 (box [63, 66) is filled, not [60, 63))."
+    )
+    # The [63, 66) box SHOULD be present because 64.5 is inside it.
+    assert 63.0 in all_levels, (
+        "63.0 box is missing but low=64.5 IS in the [63, 66) range — "
+        "floor snap should place the O at 63.0."
+    )
