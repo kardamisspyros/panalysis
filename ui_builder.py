@@ -1,4 +1,5 @@
 import logging
+from typing import Optional
 import customtkinter as ctk
 import tkinter.ttk as ttk
 import json
@@ -7,6 +8,7 @@ from pathlib import Path
 from tkinter import messagebox
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from r_analytics_bridge import PortfolioRiskMetrics
 
 logger = logging.getLogger("QuantBot.UI")
 
@@ -1129,13 +1131,14 @@ class UIBuilderMixin:
             command=self._on_tab_change)
         self.tabview.pack(fill="both", expand=True)
 
-        self.tab_chart       = self.tabview.add("📊 Live Dashboard")
-        self.tab_rules       = self.tabview.add("📝 Strategy Builder")
-        self.tab_strategy_bt = self.tabview.add("🔬 Strategy BT")
-        self.tab_history     = self.tabview.add("📋 Signal History")
-        self.tab_live_trades = self.tabview.add("📒 Live Trades")
-        self.tab_scanner     = self.tabview.add("🔍 Scanner")
-        self.tab_pnf         = self.tabview.add("📈 P&F Chart")
+        self.tab_chart        = self.tabview.add("📊 Live Dashboard")
+        self.tab_rules        = self.tabview.add("📝 Strategy Builder")
+        self.tab_strategy_bt  = self.tabview.add("🔬 Strategy BT")
+        self.tab_history      = self.tabview.add("📋 Signal History")
+        self.tab_live_trades  = self.tabview.add("📒 Live Trades")
+        self.tab_scanner      = self.tabview.add("🔍 Scanner")
+        self.tab_pnf          = self.tabview.add("📈 P&F Chart")
+        self.tab_risk_metrics = self.tabview.add("📉 Risk Metrics")
 
         self._build_dashboard_tab()
         self._build_strategy_builder_tab()
@@ -1144,6 +1147,7 @@ class UIBuilderMixin:
         self._build_live_trades_tab()
         self._build_scanner_tab()
         self._build_pnf_tab()
+        self._build_risk_metrics_tab()
 
         # Matplotlib canvases (packed into tab_tf1 / tab_tf2)
         # Charts remain dark-themed for readability regardless of the app's light theme
@@ -3438,6 +3442,7 @@ class UIBuilderMixin:
         self._pnf_pre_fs_geometry  = None   # geometry snapshot before fullscreen
         self._pnf_live_after       = None   # pending after() ID for live poll loop
         self._pnf_live_fetching    = False  # guard: suppress overlapping live fetches
+        self._pnf_live_fp          = None   # skip-unchanged fingerprint (reset in _pnf_draw)
         self._pnf_hist_scat_bull   = None   # locked historical X scatter
         self._pnf_hist_scat_bear   = None   # locked historical O scatter
         self._pnf_live_scat_bull   = None   # faded X scatter for active (unconfirmed) column
@@ -4185,7 +4190,7 @@ class UIBuilderMixin:
             except Exception:
                 fp = None
 
-            if fp is not None and fp == getattr(self, "_pnf_live_fp", None):
+            if fp is not None and fp == self._pnf_live_fp:
                 # Rebuild would be identical → chart already correct.
                 self._pnf_wcfg(self._pnf_status_lbl,
                     text=f"● Live  {price:,.4f}", text_color=_RED)
@@ -5108,3 +5113,57 @@ class UIBuilderMixin:
                 self.canvas_pnf.draw_idle()
             except Exception:
                 pass
+
+    # ── Tab: Portfolio Risk Metrics ───────────────────────────────────────────
+
+    def _build_risk_metrics_tab(self) -> None:
+        tab = self.tab_risk_metrics
+
+        hdr = ctk.CTkFrame(tab, fg_color=_BG3, corner_radius=0, height=36)
+        hdr.pack(fill="x")
+        hdr.pack_propagate(False)
+        ctk.CTkLabel(
+            hdr, text="Portfolio Risk Metrics  (R analytics output)",
+            font=("Arial", 12, "bold"), text_color=_T1,
+        ).pack(side="left", padx=12, pady=8)
+
+        self._risk_scroll = ctk.CTkScrollableFrame(tab, fg_color=_BG2)
+        self._risk_scroll.pack(fill="both", expand=True, padx=10, pady=8)
+        self._fix_scroll_region(self._risk_scroll)
+
+        self._populate_risk_metrics()
+
+    def _populate_risk_metrics(self) -> None:
+        """Render (label, value) rows from r_analytics into the risk metrics panel."""
+        for w in self._risk_scroll.winfo_children():
+            w.destroy()
+
+        metrics: Optional[PortfolioRiskMetrics] = getattr(self, "_r_analytics", None)
+
+        if metrics is None:
+            ctk.CTkLabel(
+                self._risk_scroll,
+                text="No analytics data — run R pipeline first",
+                font=("Arial", 12), text_color=_T3,
+            ).pack(pady=40)
+            return
+
+        if metrics.symbol or metrics.generated_at:
+            ctk.CTkLabel(
+                self._risk_scroll,
+                text=f"{metrics.symbol or ''}  ·  Generated: {metrics.generated_at or '—'}",
+                font=("Arial", 10), text_color=_T3,
+            ).pack(anchor="w", padx=4, pady=(6, 4))
+
+        for i, (label, value) in enumerate(metrics.display_rows()):
+            row_bg = _BG1 if i % 2 == 0 else _BG2
+            row = ctk.CTkFrame(self._risk_scroll, fg_color=row_bg, corner_radius=4)
+            row.pack(fill="x", padx=2, pady=1)
+            ctk.CTkLabel(
+                row, text=label, width=200,
+                font=("Arial", 11), text_color=_T2, anchor="w",
+            ).pack(side="left", padx=(12, 4), pady=6)
+            ctk.CTkLabel(
+                row, text=value, width=120,
+                font=("Arial", 11, "bold"), text_color=_T1, anchor="e",
+            ).pack(side="left", padx=(4, 12), pady=6)

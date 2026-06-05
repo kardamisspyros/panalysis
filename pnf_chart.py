@@ -1081,14 +1081,22 @@ class PnFBlitManager:
         """
         Update the active column without a full redraw.
         Falls back to ``canvas.draw_idle()`` when the buffer is stale.
+
+        Scatter offsets are always updated first so that even the draw_idle()
+        fallback path (stale background, e.g. during pan/zoom) renders the
+        current live price rather than the previous tick's positions.
         """
+        # Update offsets unconditionally — ensures the draw_idle() fallback
+        # below also reflects the current tick's data.
+        if self._scat_bull is not None:
+            self._scat_bull.set_offsets(bull_offsets)
+        if self._scat_bear is not None:
+            self._scat_bear.set_offsets(bear_offsets)
         if self._bg is None or self._scat_bull is None:
             self._canvas.draw_idle()
             return
         try:
             self._canvas.restore_region(self._bg)
-            self._scat_bull.set_offsets(bull_offsets)
-            self._scat_bear.set_offsets(bear_offsets)
             self._ax.draw_artist(self._scat_bull)
             self._ax.draw_artist(self._scat_bear)
             # Reversal line + label change with the active column — redraw on top.
