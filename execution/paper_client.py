@@ -11,6 +11,7 @@ restart (unless persisted via state_store).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import time
@@ -83,11 +84,21 @@ class PaperBrokerClient:
         time_in_force:  str             = "GTC",
         raise_on_error: bool            = False,
     ) -> OrderResult:
-        fill_price = (
-            price
-            if (order_type == "Limit" and price)
-            else _fetch_mark_price(symbol)
-        ) or 0.0
+        if order_type == "Limit" and price:
+            fill_price = price
+        else:
+            # to_thread: yfinance fetch is blocking HTTP — keep it off the loop.
+            fill_price = await asyncio.to_thread(_fetch_mark_price, symbol)
+
+        if not fill_price or fill_price <= 0:
+            # A failed price fetch must REJECT, never fill at 0.0 (would
+            # corrupt paper PnL on the closing leg).
+            logger.warning("Paper order rejected — no price for %s", symbol)
+            return OrderResult(
+                success    = False,
+                error_code = 10090,
+                error_msg  = f"price unavailable for {symbol}",
+            )
 
         fake_id = f"paper-{uuid.uuid4().hex[:12]}"
         if order_link_id is None:
@@ -183,7 +194,7 @@ class PaperBrokerClient:
         for sym, pos in snapshot.items():
             if symbol and sym != symbol:
                 continue
-            mark = _fetch_mark_price(sym)
+            mark = await asyncio.to_thread(_fetch_mark_price, sym)
             upnl = 0.0
             if mark is not None:
                 upnl = (
@@ -238,7 +249,7 @@ class PaperBrokerClient:
         raise_on_error: bool = False,
     ) -> Optional[float]:
         """Return the current market price (yfinance)."""
-        return _fetch_mark_price(symbol)
+        return await asyncio.to_thread(_fetch_mark_price, symbol)
 
     async def set_trading_stop(
         self,
