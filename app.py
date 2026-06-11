@@ -1,4 +1,5 @@
 import streamlit as st
+import app_paths  # noqa: F401  — installs source-package paths before first-party imports
 from data_bridge import BybitBridge
 import plotly.graph_objects as go
 

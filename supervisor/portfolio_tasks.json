@@ -1,0 +1,112 @@
+{
+  "tasks": [
+    {
+      "id": 1,
+      "name": "Portfolio State Tracker",
+      "phases": [
+        "Read CLAUDE.md and portfolio_risk_plan/PHASE_0_portfolio_state.md. Create portfolio_state.py: a thread-safe PortfolioState class with OpenPosition and OptionPosition dataclasses. Implements: update_position(), close_position(), get_all_positions(), get_total_exposure(), get_portfolio_value(), get_exposure_by_symbol(), get_daily_pnl(), get_drawdown_pct(). Tracks peak_value for DD calculation. Also tracks option_positions: list[OptionPosition] (initially empty, populated via UI). Reads initial state from trading_state.db and paper_trading_state.db on startup (missing DB → empty state, no crash). NOTE: reads P&L from local DB only — no Bybit API calls.",
+        "Wire PortfolioState into signal_consumer.py (update on fill) and order_manager.py (close on exit). After editing these files invoke security-reviewer (Hard Rule 5) and resolve all FAIL items. Write unit tests: P&L calculation, exposure aggregation, DD tracking with mock positions. Run pytest (baseline + new tests pass)."
+      ],
+      "constraints": "Read CLAUDE.md first. signal_consumer.py and order_manager.py are security-review trigger files — MANDATORY after editing. Thread-safe: use threading.Lock(). Missing DB → empty state (silent skip). Data source: local DB only (no broker API). pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 2,
+      "name": "Correlation Engine",
+      "phases": [
+        "Read CLAUDE.md and portfolio_risk_plan/PHASE_1_correlation_engine.md. Create correlation_engine.py: CorrelationEngine class with rolling pairwise correlations. Implements: update(symbol, returns), get_correlation(sym_a, sym_b), get_max_correlation_with_open(symbol, open_positions), get_matrix(). Rolling window=30 bars, TTL cache=300s, min 10 observations. Thread-safe with threading.Lock(). Cluster risk flag: if max pairwise correlation > 0.7 between any two open positions → flag as cluster risk.",
+        "Wire CorrelationEngine into data_bridge.py: on each new bar, compute log return and call corr_engine.update(). Write unit tests: corr(A,A)=1.0, corr(A,-A)≈-1.0, TTL cache, None if <10 observations, cluster flag triggers at ρ>0.7. Run full pytest (baseline green)."
+      ],
+      "constraints": "Read CLAUDE.md first. No security-reviewer needed (no live-money files). Cache TTL must prevent recomputation every tick. Thread-safe. Cluster risk threshold ρ=0.7 configurable. pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 3,
+      "name": "Portfolio VaR/CVaR with Live Alert",
+      "phases": [
+        "Read CLAUDE.md and portfolio_risk_plan/PHASE_2_var_cvar.md. Create portfolio_var.py: PortfolioVaR class implementing compute_position_var(), compute_portfolio_var() using parametric method with correlation matrix from CorrelationEngine, compute_cvar_approx() = VaR × 1.25, get_var_history() rolling 288 points (24h at 5min intervals). Uses σ_t from vol_targeting.py VolatilityTargetSizer (do not recompute vol).",
+        "Add live CVaR alert gate (section 2.4 in PHASE_2_var_cvar.md): background thread checks CVaR every 5 minutes; if CVaR > 5% NAV → Telegram alert (anti-spam: max 1/hour) + UI badge turns red. Write unit tests: 1 position → portfolio VaR = position VaR; 2 perfectly correlated → VaR ≈ sum; 2 uncorrelated → VaR < sum; CVaR alert fires at >5%, not at ≤5%. Run full pytest (baseline green)."
+      ],
+      "constraints": "Read CLAUDE.md first. No security-reviewer needed. CVaR alert is informational only (no trade blocking). Use existing σ_t from vol_targeting.py — do not duplicate vol calculation. CVAR_ALERT_THRESHOLD default = 0.05 (5% NAV), configurable. pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 4,
+      "name": "Circuit Breakers",
+      "phases": [
+        "Read CLAUDE.md and portfolio_risk_plan/PHASE_3_circuit_breakers.md carefully — the spec has precise behavior for each CB. Create circuit_breaker.py with CircuitBreakerConfig and CircuitBreakerResult dataclasses and CircuitBreaker class implementing 6 circuit breakers: CB-1 daily loss limit (2% NAV → REJECT all signals for the day), CB-2 max drawdown from peak (10% NAV → REDUCE position sizes by 50%, NOT reject), CB-3 concentration limit per symbol (20%), CB-4 total exposure limit (90%), CB-5 sector concentration (30%), CB-6 losing streak (3 consecutive losses → reduce R to 0.5%, NOT reject — resets after next winning trade). CircuitBreakerResult must carry qty_multiplier (CB-2) and r_override (CB-6).",
+        "Integrate CircuitBreaker into risk_manager.py as the FIRST gate in evaluate() — before EV/RR gate, before DRC/meta/regime logic. Apply qty_multiplier to final qty, apply r_override to risk_per_trade_pct. Add Telegram alerts (anti-spam: max 1/hour per CB). Add manual reset buttons in ui_builder.py Risk panel. After editing risk_manager.py invoke security-reviewer (Hard Rule 5) and resolve FAIL items. Write unit tests: CB-1 blocks at 2.1%, CB-2 returns qty×0.5 (not reject) at 10.1% DD, CB-6 triggers at 3rd loss with r_override=0.005, resets after win, all CBs OFF = same behaviour. Run full pytest. NOTE: CB-1 and CB-6 read from local DB (trading_state.db / signals.db) — no Bybit API."
+      ],
+      "constraints": "Read CLAUDE.md first. risk_manager.py edit REQUIRES security-reviewer (Hard Rule 5). CB-2 MUST reduce (not reject) — this is critical. CB-6 MUST reduce R (not reject). Default thresholds: CB-1=2%, CB-2=10%, CB-3=20%, CB-4=90%, CB-5=30%, CB-6=3 losses. All CBs independently togglable (default ON). Data source: local DB only. pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 5,
+      "name": "Correlation-Adjusted Position Sizing",
+      "phases": [
+        "Read CLAUDE.md and portfolio_risk_plan/PHASE_4_correlation_sizing.md. Add correlation-adjusted sizing to risk_manager.py evaluate(): after circuit_breaker check, before EV/RR gate. corr_factor = clamp(1 - max_corr × corr_sensitivity, corr_min_factor, 1.0). Direction-aware: only compare same-direction positions (BUY vs BUY, SELL vs SELL). If max correlation > 0.7 (cluster risk threshold) → corr_factor applied. New RiskConfig fields: use_correlation_sizing (default OFF), corr_sensitivity=0.5, corr_min_factor=0.3. After editing risk_manager.py invoke security-reviewer (Hard Rule 5) and resolve all FAIL items.",
+        "Write unit tests: corr=0.85 same direction → size reduced; opposite direction → no reduction; corr=0.0 → factor=1.0; use_correlation_sizing=False → identical behaviour; factor never goes below corr_min_factor (0.3). Run full pytest (baseline green)."
+      ],
+      "constraints": "Read CLAUDE.md first. risk_manager.py edit REQUIRES security-reviewer. Factor floor 0.3 — correlation alone never fully blocks a trade. Flag default OFF. Cluster threshold ρ=0.7 (same as correlation_engine.py). pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 6,
+      "name": "EV Gate & Reward/Risk Gate",
+      "phases": [
+        "Read CLAUDE.md and portfolio_risk_plan/PHASE_9_ev_rr_gate.md. Create ev_rr_gate.py with EVStats, EVRRConfig, and EVRRGate class. Implements check_ev() (EV = p×avg_win − (1−p)×avg_loss, queried from signals.db per symbol+strategy+direction; EV≤0 → REJECT; <5 trades → skip/allow) and check_rr() (tp_distance/sl_distance ≥ min_rr_ratio=2.0; missing TP/SL → skip/allow). Cache TTL = 1 hour. TradeProposal gains ev: float|None and rr_ratio: float|None fields.",
+        "Integrate EVRRGate into risk_manager.py evaluate() after circuit_breaker check, before DRC sizing. Add EVRRConfig sub-config to RiskConfig. After editing risk_manager.py invoke security-reviewer (Hard Rule 5) and resolve FAIL items. Write unit tests: EV>0→allow, EV=0→block, EV<0→block, <5 trades→allow, RR=3→allow, RR=1.5→block, RR=2.0→allow, TP absent→allow, both gates OFF→identical. Run full pytest (baseline green)."
+      ],
+      "constraints": "Read CLAUDE.md first. risk_manager.py edit REQUIRES security-reviewer. EV gate: insufficient history (<5 trades) MUST allow (never block new assets). RR gate: missing TP or SL MUST allow (cannot compute). Both gates default ON. min_rr_ratio default 2.0. pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 7,
+      "name": "Signal Ranking and Capital Allocator",
+      "phases": [
+        "Read CLAUDE.md and portfolio_risk_plan/PHASE_5_signal_ranking.md. Create signal_scorer.py: ScoredSignal dataclass and SignalScorer class. Composite score = p_meta × P_trend × (σ_target/σ_t) × w_winrate. Missing component (model OFF) → 1.0 neutral. Create capital_allocator.py: CapitalAllocator with 3 allocation modes: SCORE_PROPORTIONAL, EQUAL_WEIGHT, VOL_PARITY. max_signals=5, min_allocation=50 USDT. Win rate stats queried from signals.db, cached 1 hour.",
+        "Integrate scorer/allocator into engine.py scanner path: collect signals → rank → top-N → allocate. Pass allocated_usdt to signal_consumer.py. After editing signal_consumer.py invoke security-reviewer (Hard Rule 5). Write unit tests: 3 signals score-proportional → allocations sum = available_capital; score=0 → allocation=0; min_allocation floor. Run full pytest."
+      ],
+      "constraints": "Read CLAUDE.md first. signal_consumer.py edit REQUIRES security-reviewer. Missing ML model → score component = 1.0 (neutral). min_allocation floor always respected. pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 8,
+      "name": "Kelly Criterion Sizing",
+      "phases": [
+        "Read CLAUDE.md and portfolio_risk_plan/PHASE_6_kelly.md. Create kelly_sizing.py: KellyStats dataclass and KellySizer class. Formula: f* = (p×b − q)/b, f_quarter = f*/4, capped at max_kelly_fraction=0.05. Queries signals.db for win_rate, avg_win, avg_loss per (symbol, strategy, direction). Returns None if <5 trades. Cache refreshes every 60 minutes. KellyStats confidence: HIGH (n>30) / MEDIUM (n>10) / LOW (<10). Negative f* → treated as 0.",
+        "Integrate KellySizer into risk_manager.py: new flag use_kelly_sizing (default OFF). If True and stats available: kelly_usdt = kelly_sizer.get_kelly_usdt() → replaces base size. If None → fallback to standard sizing. After editing risk_manager.py invoke security-reviewer (Hard Rule 5). Write unit tests: f* formula correct, f_quarter=f*/4, capped at 5%, <5 trades→None→fallback, negative f*→0, Kelly OFF→identical behaviour. Run full pytest."
+      ],
+      "constraints": "Read CLAUDE.md first. risk_manager.py edit REQUIRES security-reviewer. Quarter Kelly (f*/4) is the ONLY mode — never full Kelly. max_kelly_fraction=0.05 hard cap. Negative f* = 0, never negative position. Flag default OFF. pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 9,
+      "name": "Portfolio Risk UI Dashboard",
+      "phases": [
+        "Read CLAUDE.md and portfolio_risk_plan/PHASE_7_ui_dashboard.md. Add new '📊 Portfolio' tab to ui_builder.py CTkTabview (lazy build). Top row: 4 panels — VaR gauge (Matplotlib arc), Daily loss progress bar (CTkProgressBar, threshold 2%), Max DD gauge (vs 10% limit), CB status grid (6 CBs with 🟢/🔴). Each panel is a CTkFrame with embedded Matplotlib figure or CTk widgets.",
+        "Add scrollable lower section with: (a) VaR time-series chart (24h), (b) Correlation heatmap (NxN, RdBu colormap, cluster risk highlighted at ρ>0.7), (c) Signal ranking + Kelly stats table, (d) EV/RR per-signal display, (e) Greeks panel (hidden if no options), (f) Stress test results panel. Wire refresh scheduler in main.py: root.after(30000, _refresh_portfolio_dashboard). All charts handle 0 positions gracefully. Run full pytest."
+      ],
+      "constraints": "Read CLAUDE.md first. No security-reviewer needed (UI only). All charts must handle empty data gracefully (0 positions → placeholder message). Blit for time-series, full redraw for heatmap (5min). Daily loss bar threshold = 2%. Max DD gauge threshold = 10%. pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 10,
+      "name": "Options & Greeks",
+      "phases": [
+        "Read CLAUDE.md and portfolio_risk_plan/PHASE_10_options_greeks.md. Create options_greeks.py: OptionPosition and GreeksResult dataclasses, GreeksConfig, and OptionsGreeksCalculator class. Implements Black-Scholes Greeks: Delta, Gamma, Theta (per day), Vega (per 1% IV change) for both calls and puts. compute_portfolio_greeks() aggregates net Greeks across all option positions. check_alerts() returns warnings when thresholds exceeded. Module is a no-op when portfolio has no options.",
+        "Add option_positions: list[OptionPosition] to PortfolioState (Phase 1). Wire OptionsGreeksCalculator into risk_manager.py (informational only — alerts via Telegram, no trade blocking). Add Greeks panel to Portfolio UI tab (hidden when no options). Manual entry form for option positions in UI. After touching risk_manager.py invoke security-reviewer (Hard Rule 5). Write unit tests: ATM call Delta≈0.5, known inputs→expected Greeks, empty→no-op, alerts fire at threshold. Run full pytest."
+      ],
+      "constraints": "Read CLAUDE.md first. Greeks are INFORMATIONAL + ALERTING only — they never block trades. Module must be completely inactive (zero overhead) when no options in portfolio. risk_manager.py touch REQUIRES security-reviewer. Black-Scholes only (no binomial/Monte-Carlo). risk_free_rate configurable (default 0.045). pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 11,
+      "name": "R Bridge Enhancement — Live Positions to Optimizer",
+      "phases": [
+        "Read CLAUDE.md and portfolio_risk_plan/PHASE_8_r_bridge.md. Create r_portfolio_bridge.py: RPortfolioBridge class with export_live_positions() (writes live_positions.json with positions + returns_history from CorrelationEngine), load_optimization() (reads portfolio_optimization.json, returns None if >60min old or missing), run_r_async() (background thread running Rscript portfolio_analytics.R, non-blocking, every 30 minutes).",
+        "Add R_OPTIMIZER allocation mode to capital_allocator.py: reads weights from portfolio_optimization.json → fallback to SCORE_PROPORTIONAL if stale/missing. Extend portfolio_analytics.R: reads live_positions.json if present, runs robust_optimizer.R, writes portfolio_optimization.json. Add R status + rebalance suggestions section to Portfolio UI tab. Write unit tests: export produces valid JSON, stale file returns None, missing file returns None. Run full pytest."
+      ],
+      "constraints": "Read CLAUDE.md first. No security-reviewer needed. Rscript not found → graceful degradation (log warning, no crash). Async R run must NOT block signal path. Stale/missing JSON → fallback always. pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 12,
+      "name": "Weekly Stress Test & Scenario Analysis",
+      "phases": [
+        "Read CLAUDE.md and portfolio_risk_plan/PHASE_11_stress_test.md. Create stress_tester.py: StressTestConfig, ScenarioResult, StressTestReport dataclasses and StressTester class. Implements 5 scenarios: SC-1 market −20%, SC-2 market −30%, SC-3 VIX spike ×3, SC-4 3-sigma move (worst/best), SC-5 sector concentration shock −40%. Uses σ_t from vol_targeting.py. Uses PortfolioState for open positions. Uses OptionsGreeksCalculator for Greeks P&L if options present.",
+        "Wire StressTester into main.py: weekly auto-scheduler (Sunday 18:00 local time). Save reports to reports/stress_{date}.json + reports/stress_{date}.md. Telegram notification with summary + warnings. Add Stress Test panel to Portfolio UI tab (results table, timestamp, 'Run Now' button, warnings in red). Write unit tests: SC-1 with known inputs → expected portfolio_value_after, empty portfolio → all losses=0, warnings generated when loss > CB-2 threshold. Run full pytest."
+      ],
+      "constraints": "Read CLAUDE.md first. No security-reviewer needed (no live-money path). StressTester is read-only — never modifies positions or triggers trades. Weekly scheduler must not block signal path (background thread). Reports folder created if absent. pytest baseline green. Never touch test_execution.py."
+    }
+  ]
+}

@@ -31,13 +31,16 @@ Entry: main.py (primary), app.py (Streamlit/optional), launcher.py (wrapper).
 
 ## Hard Rules
 
-### 1. Architecture Violations — NEVER
-- No statistical models or multi-variable optimizations in Python.
-- No R performing live API calls or order placement.
-- No tight coupling between CustomTkinter widgets and business logic.
-  - UI files MUST NOT contain business logic in widget callbacks.
-  - Business logic files MUST NOT import from ui_builder.py or main.py.
-- No asyncio.run() called inside a running event loop.
+### 1. (Removed — 2026-06-04, by owner)
+The former "Architecture Violations — NEVER" rule has been removed at the owner's
+request. Its prohibitions (no statistical/quant models in Python; no R live API
+calls; no UI/business-logic coupling; no `asyncio.run()` inside a running loop)
+are NO LONGER constitution-level rules. In particular, statistical/quant models
+in Python — `arch`/GARCH, scikit-learn meta-labeling, Kalman filters,
+volatility-targeting — are explicitly PERMITTED. The R layer remains the
+*preferred* (not mandatory) home for heavy offline research/backtesting.
+(The heading number is retained so existing "Hard Rule 5 / Security Review"
+references across the project stay valid.)
 
 ### 2. asyncio Mandate (Phase B onward)
 - All NEW I/O-bound operations MUST be implemented with asyncio, not threading.
@@ -85,9 +88,14 @@ The review's ❌ FAIL items must be resolved in the same session.
 ## DRC Decision Flow (risk_manager.py) — Do Not Alter Without Full Review
 1. any_edge == False → REJECT
 2. snapped_tp/sl_pct present → override base TP/SL
-3. BULL/BEAR win_rate * 100 < 40% → REJECT
-4. trade_aggressively == False → halve leverage
-5. Otherwise → APPROVE (or REDUCE if values changed)
+3. BULL/BEAR win_rate * 100 < 20% → REJECT (extreme floor only)
+   Otherwise: compute single graded factor:
+     P_trend       = max(posterior_by_state[s] for s in trend_regime_ids)
+     w_winrate     = min(win_rate / 0.5, 1.0)   [50% win_rate = 1.0, no penalty]
+     regime_factor = w_winrate × P_trend
+     leverage      = max(1.0, leverage × regime_factor)
+   Fallback (pre-Phase-C JSON): trade_aggressively=False → p_trend=0.5
+4. Otherwise → APPROVE (or REDUCE if values changed)
 
 ---
 
@@ -103,8 +111,8 @@ from engine import run_waterfall_threaded  # in ui_builder.py
 # WRONG — asyncio.run() inside running loop
 async def handler(): asyncio.run(some_coro())
 
-# WRONG — statistical model in Python
-def optimize_params(): scipy.optimize.minimize(...)
+# NOTE — statistical/quant models in Python are now PERMITTED (Rule 1 removed).
+# e.g. arch/GARCH, sklearn, Kalman, vol-targeting may live in Python modules.
 ```
 
 ## Correct Patterns

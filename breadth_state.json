@@ -1,0 +1,7 @@
+{
+  "start_date": "2020-01-01",
+  "indicator": "Strategy Breadth",
+  "sb_strategy": "Backtest",
+  "sb_index": "Nasdaq-100",
+  "sb_tf": "D"
+}

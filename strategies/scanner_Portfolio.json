@@ -1,0 +1,19 @@
+{
+  "assets": [
+    {
+      "symbol": "SMCI",
+      "tf": "D",
+      "strategy": "Stocks"
+    },
+    {
+      "symbol": "FIG",
+      "tf": "D",
+      "strategy": "Stocks 1"
+    },
+    {
+      "symbol": "SERV",
+      "tf": "D",
+      "strategy": "Stocks 1"
+    }
+  ]
+}

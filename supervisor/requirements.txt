@@ -1,0 +1,7 @@
+# Εξαρτήσεις του AI Supervisor (Python 3.10+)
+python-dotenv>=1.0.0
+openai>=1.30.0
+
+# Ψευδο-τερματικό στα Windows (ConPTY). Στο Linux/Mac χρησιμοποιείται το
+# stdlib `pty`, οπότε το pywinpty εγκαθίσταται ΜΟΝΟ σε Windows.
+pywinpty>=2.0.0; platform_system == "Windows"

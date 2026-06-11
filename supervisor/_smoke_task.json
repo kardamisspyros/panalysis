@@ -1,0 +1,12 @@
+{
+  "tasks": [
+    {
+      "id": 99,
+      "name": "Smoke test - επαλήθευση pipeline",
+      "phases": [
+        "Δημιούργησε ένα αρχείο supervisor/hello_supervisor.txt που να περιέχει ΜΟΝΟ τη γραμμή: AI Supervisor pipeline OK"
+      ],
+      "constraints": "Δημιούργησε ΜΟΝΟ αυτό το ένα αρχείο. Μην αγγίξεις κανένα άλλο αρχείο του project. Μην τρέξεις καμία άλλη εντολή."
+    }
+  ]
+}

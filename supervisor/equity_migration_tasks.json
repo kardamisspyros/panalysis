@@ -1,0 +1,86 @@
+{
+  "_readme": "Equity Migration — Remove Bybit/crypto, refocus on equities/indices/commodities. Run AFTER tasks.json and portfolio_tasks.json are complete. Full plan: EQUITY_MIGRATION_PLAN.md. Data source: yfinance only. Freedom24 client excluded — done manually with user.",
+  "tasks": [
+    {
+      "id": 1,
+      "name": "Safety Commit + data_bridge.py → MarketDataBridge",
+      "phases": [
+        "Read CLAUDE.md and EQUITY_MIGRATION_PLAN.md (Group 2, data_bridge.py section). First: run 'git add -A' and 'git commit -m \"chore: pre-equity-migration safety checkpoint\"' to create a rollback point before any destructive changes. Then rewrite data_bridge.py: remove the entire BybitBridge class, remove 'from pybit.unified_trading import HTTP' import, remove _paginate_bybit(), get_funding_history(), get_closed_pnl(), get_open_positions(), get_fee_rates(), get_usdt_balance(), thread-local pybit session management (_local, _bybit_blacklist), and all references to category='linear'. Keep and rename: rename class BybitBridge → MarketDataBridge. The yfinance path (get_prices()) must be fully preserved and unchanged. Run full pytest (215+ passed). Verify MarketDataBridge instantiates and get_prices() works for a stock symbol like 'SPY'."
+      ],
+      "constraints": "Read CLAUDE.md first. Git commit MUST happen before any file changes — this is the rollback point. BybitBridge rename to MarketDataBridge: keep the same public interface (get_prices, get_candles etc) so callers need only import update. Do NOT touch main.py or app.py imports yet (done in Task 5). pybit package removal: do not uninstall — just remove the import. pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 2,
+      "name": "paper_client.py — Remove Bybit price source, use yfinance",
+      "phases": [
+        "Read CLAUDE.md and EQUITY_MIGRATION_PLAN.md (Group 2, paper_client.py section). Rewrite paper_client.py: remove all imports from bybit_client (OrderResult, PositionInfo, PositionsResult, OpenOrderInfo, OpenOrdersResult etc), remove _fetch_mark_price() method that calls Bybit public API, remove _get_public_session() Bybit session. Replace price source: use yfinance (yf.Ticker(symbol).fast_info['last_price'] or equivalent) to get current price for paper fill simulation. Keep ALL paper fill simulation logic intact (balance tracking, position management, fill at price). Run full pytest (215+ passed)."
+      ],
+      "constraints": "Read CLAUDE.md first. Paper fill simulation logic (balance, positions, order simulation) must be preserved byte-for-byte in behaviour. Only the price SOURCE changes: Bybit mark price → yfinance last price. If yfinance price unavailable → raise clear exception (do not silently return 0). pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 3,
+      "name": "engine.py — Remove crypto-specific logic",
+      "phases": [
+        "Read CLAUDE.md and EQUITY_MIGRATION_PLAN.md (Group 3, engine.py section). Make the following surgical removals from engine.py: (1) Remove _CRYPTO_QUOTES tuple (~line 194) and _is_crypto_symbol() function (~line 197) — remove all call sites too. (2) Change leverage defaults from 5.0 → 1.0 (equities have no inherent margin leverage). (3) Remove funding rate display and uPnL/contract formatting. (4) Remove fetch_bybit_fee_rate method (~line 2329) and its UI button wiring. (5) Remove fetch_bybit_balance method (~line 2352) and its UI button wiring. Anywhere _is_crypto_symbol() was called to branch logic, remove the crypto branch and keep the equity/default path. Run full pytest (215+ passed)."
+      ],
+      "constraints": "Read CLAUDE.md first. Surgical removals only — do not refactor surrounding logic. The waterfall signal engine, MTF aggregation, S-score, _decide_verdict — all UNTOUCHED. Only remove the Bybit/crypto-specific methods and the crypto asset-classifier. No security-reviewer needed (engine.py is not a live-money trigger file). pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 4,
+      "name": "UI cleanup — live_trading_app.py + ui_builder.py",
+      "phases": [
+        "Read CLAUDE.md and EQUITY_MIGRATION_PLAN.md (Group 3, live_trading_app.py and ui_builder.py sections). In live_trading_app.py: (1) Remove the perp risk panel entirely (push_perp_risk ~line 18, perp risk panel ~line 620, reset perp widgets ~lines 1685-1686, perp risk methods ~lines 2191-2202). (2) Relabel strings: 'Balance (USDT)' → 'Account Balance', 'Margin (USDT)' → 'Margin', 'Risk (USDT)' → 'Risk'. (3) Change default symbol from 'BTCUSDT' → 'SPY' (~line 1949 and ~line 331). In ui_builder.py: remove the 'Fetch Bybit fee rate' button (~line 1880) and 'Fetch Bybit balance' button (~line 1889). Run full pytest (215+ passed)."
+      ],
+      "constraints": "Read CLAUDE.md first. UI-only changes — no logic changes. Remove perp widgets cleanly (no dangling references). Default symbol 'SPY' is a sensible equity default. No security-reviewer needed. pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 5,
+      "name": "Entry points update — main.py + app.py",
+      "phases": [
+        "Read CLAUDE.md and EQUITY_MIGRATION_PLAN.md (Group 3, main.py and app.py sections). In main.py: change 'from data_bridge import BybitBridge' → 'from data_bridge import MarketDataBridge' and 'BybitBridge()' → 'MarketDataBridge()'. In app.py: same import change — 'from data_bridge import BybitBridge' → 'from data_bridge import MarketDataBridge' and 'bridge = BybitBridge()' → 'bridge = MarketDataBridge()'. Search the entire codebase for any remaining 'BybitBridge' references and update them all. Run full pytest (215+ passed). Verify main.py imports cleanly (python -c 'import main' should not error)."
+      ],
+      "constraints": "Read CLAUDE.md first. Only import/instantiation changes — no logic changes. Use grep to find ALL BybitBridge references and update every one. No security-reviewer needed. pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 6,
+      "name": "live_bridge.py — Remove Bybit wiring (SECURITY REVIEW REQUIRED)",
+      "phases": [
+        "Read CLAUDE.md and EQUITY_MIGRATION_PLAN.md (Group 2, live_bridge.py section). Rewrite live_bridge.py: remove 'from bybit_client import AsyncBybitClient, BybitConfig', remove BybitConfig.from_env() and BYBIT_API_KEY/BYBIT_API_SECRET env var reads, remove Bybit ping() connectivity check. In build_execution_engine(): replace the Bybit client instantiation with a placeholder that raises NotImplementedError('Broker client not yet configured — awaiting Freedom24 API integration'). The wiring of OrderManager, RiskManager, SignalConsumer, ExecutionEngine must remain intact and unchanged — only the broker client injection changes. build_paper_engine() should use PaperClient with yfinance pricing (from updated paper_client.py). After editing live_bridge.py invoke security-reviewer (Hard Rule 5) and resolve all FAIL items. Run full pytest (215+ passed)."
+      ],
+      "constraints": "Read CLAUDE.md first. MANDATORY security-reviewer after editing live_bridge.py (Hard Rule 5). The execution stack wiring (OrderManager, RiskManager, SignalConsumer, ExecutionEngine) must be PRESERVED — only broker client injection changes. build_execution_engine() raises NotImplementedError for now (live trading disabled until Freedom24 ready). build_paper_engine() must work with yfinance-based PaperClient. pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 7,
+      "name": "order_manager.py + test_execution.py — Generic status mapping",
+      "phases": [
+        "Read CLAUDE.md and EQUITY_MIGRATION_PLAN.md (Group 3, order_manager.py and test_execution.py sections). In order_manager.py: replace the Bybit-specific orderStatus string mapping (Created, New, PartiallyFilled, Filled, Cancelled, Rejected, Deactivated ~lines 70-78) with generic equivalents that map common broker status strings to internal OrderStatus enum. Keep the same internal OrderStatus enum values — only the incoming string mapping changes. Use generic strings: 'filled'/'FILLED', 'cancelled'/'CANCELED', 'rejected'/'REJECTED', 'partial'/'PARTIALLY_FILLED' etc. After editing order_manager.py invoke security-reviewer (Hard Rule 5) and resolve all FAIL items. In test_execution.py: remove 'from bybit_client import BybitClient, BybitConfig, OrderResult', replace with generic equivalents or mock dataclasses. Update test doubles: 'bybit-oid-1' → 'order-001'. Run full pytest (215+ passed)."
+      ],
+      "constraints": "Read CLAUDE.md first. order_manager.py edit REQUIRES security-reviewer (Hard Rule 5). Internal OrderStatus enum values must NOT change — only the incoming string mapping. test_execution.py can be edited (it's in this task explicitly). pytest baseline green."
+    },
+    {
+      "id": 8,
+      "name": "risk_manager.py — Cosmetic rename _usdt → _ccy",
+      "phases": [
+        "Read CLAUDE.md and EQUITY_MIGRATION_PLAN.md (Group 3, risk_manager.py section). In risk_manager.py: rename all variable names with '_usdt' suffix to '_ccy' (e.g. min_position_usdt → min_position_ccy, max_position_usdt → max_position_ccy, capital_at_risk_usdt → capital_at_risk_ccy etc). This is a cosmetic rename only — zero logic changes. Use search-and-replace carefully: only rename local variables and config field names, NOT external method names or database column names. After editing risk_manager.py invoke security-reviewer (Hard Rule 5) and resolve all FAIL items. Run full pytest (215+ passed)."
+      ],
+      "constraints": "Read CLAUDE.md first. risk_manager.py edit REQUIRES security-reviewer (Hard Rule 5). COSMETIC ONLY — no logic, no formula, no gate changes. If a field name is part of a JSON interface (e.g. strategy JSON save/load) do NOT rename it (would break existing strategy files). Only rename pure Python internal variables. pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 9,
+      "name": "R analytics + CLAUDE.md — Equity annualization + identity update",
+      "phases": [
+        "Read CLAUDE.md and EQUITY_MIGRATION_PLAN.md (Group 3, portfolio_analytics.R and CLAUDE.md sections). In portfolio_analytics.R: find all annualization scale references (~lines 114, 472, 489) and change from 365 (crypto calendar days) to 252 (equity trading days). Search for any other hardcoded '365' used as trading days and update them. Keep comments explaining the change. In CLAUDE.md: (1) Update Identity section: change 'Personal cryptocurrency trading signal generator. Bybit markets.' → 'Personal trading signal generator. Equity markets, indices, commodities.'. (2) Remove bybit_client.py from the security review trigger list (it will be deleted). (3) Update Layer 1 files list: remove bybit_client.py, update data_bridge.py note to say MarketDataBridge. Run full pytest (215+ passed)."
+      ],
+      "constraints": "Read CLAUDE.md first. No security-reviewer needed. R changes: ONLY annualization constants — do not touch any formulas or model logic. CLAUDE.md changes: identity + file list only. pytest baseline green. Never touch test_execution.py."
+    },
+    {
+      "id": 10,
+      "name": "Delete all crypto-only files (FINAL STEP)",
+      "phases": [
+        "Read CLAUDE.md and EQUITY_MIGRATION_PLAN.md (Group 1). This task runs LAST — all previous tasks must be complete and pytest must be green before proceeding. Verify: (1) no file in the project imports from bybit_client.py (run grep -r 'bybit_client' --include='*.py' and confirm 0 results). (2) pytest passes (215+ passed). Then delete the following files: bybit_client.py, test_phase_c.py, FREEDOM24_MIGRATION_INVENTORY.md, BTC.json, 'Main Crypto.json', 'Secondary Crypto.json', SOL.json, scanner_Crypto.json, ml_meta_BTCUSDT.json, ml_meta_SOLUSDT.json. Then delete the entire _backups/ directory. After deletion: run pytest again to confirm still green. Run git status to confirm only expected files are deleted.",
+        "Create new equity strategy JSON template files to replace the deleted crypto configs: create 'Equities.json' (template for stock trading — SPY, QQQ, AAPL type symbols), 'Indices.json' (template for index trading — SPX, NDX, DAX), 'Commodities.json' (template for commodities — GLD, SLV, OIL). Base the templates on the existing Stocks.json structure. Update memory/pending_tasks.md to mark the equity migration as complete. Run full pytest (215+ passed) one final time."
+      ],
+      "constraints": "Read CLAUDE.md first. PREREQUISITE: grep for 'bybit_client' imports must return 0 results before any deletion. PREREQUISITE: pytest must be green before deletion. Deletions are IRREVERSIBLE — verify prerequisites strictly. Do not delete any file not listed above. _backups/ folder: delete entirely (all timestamped snapshots). After deletion: pytest must still be green (no import errors). Never touch test_execution.py."
+    }
+  ]
+}
