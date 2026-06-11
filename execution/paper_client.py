@@ -1,12 +1,12 @@
 """
 paper_client.py
 ===============
-Drop-in replacement for BybitClient that simulates order execution
-using real mainnet prices but never submitting actual orders.
+Simulated broker client for paper trading — fills orders at real market
+prices (via yfinance) but never submits actual orders.
 
-Every Market order fills immediately at the current mark price fetched
-from Bybit's public (unauthenticated) ticker API.  Balance and positions
-are tracked in-memory.  State resets on process restart.
+Every Market order fills immediately at the current market price.
+Balance and positions are tracked in-memory.  State resets on process
+restart (unless persisted via state_store).
 """
 
 from __future__ import annotations
@@ -17,9 +17,7 @@ import time
 import uuid
 from typing import Optional
 
-from pybit.unified_trading import HTTP
-
-from bybit_client import (
+from broker_types import (
     OrderResult,
     PositionInfo, PositionsResult,
     OpenOrderInfo, OpenOrdersResult,
@@ -27,41 +25,28 @@ from bybit_client import (
 
 logger = logging.getLogger(__name__)
 
-_PUBLIC_SESSION: Optional[HTTP] = None
-_PUBLIC_LOCK = threading.Lock()
-
-
-def _get_public_session() -> HTTP:
-    global _PUBLIC_SESSION
-    with _PUBLIC_LOCK:
-        if _PUBLIC_SESSION is None:
-            _PUBLIC_SESSION = HTTP()   # no api_key/api_secret → public endpoints only
-    return _PUBLIC_SESSION
-
 
 def _fetch_mark_price(symbol: str) -> Optional[float]:
-    """Return current mark price from Bybit public API (no auth required)."""
+    """Return the current market price via yfinance (delayed for equities)."""
     try:
-        resp  = _get_public_session().get_tickers(category="linear", symbol=symbol)
-        items = resp.get("result", {}).get("list", [])
-        if items:
-            v = items[0].get("markPrice") or items[0].get("lastPrice")
-            return float(v) if v else None
+        import yfinance as yf  # lazy: avoid import cost on app startup
+        price = yf.Ticker(symbol).fast_info.last_price
+        return float(price) if price else None
     except Exception as exc:
-        logger.warning("paper: mark price fetch failed %s: %s", symbol, exc)
+        logger.warning("paper: price fetch failed %s: %s", symbol, exc)
     return None
 
 
 # ── Paper client ──────────────────────────────────────────────────────────────
 
-class PaperBybitClient:
+class PaperBrokerClient:
     """
-    Simulated Bybit client for paper trading.
+    Simulated broker client for paper trading.
 
-    - Fetches real mainnet prices via the public Bybit API.
-    - All orders fill immediately at the current mark price.
-    - Nothing touches the exchange.
-    - Balance starts at ``paper_balance`` USDT and adjusts on every closed trade.
+    - Fetches real market prices via yfinance.
+    - All orders fill immediately at the current market price.
+    - Nothing touches any exchange/broker.
+    - Balance starts at ``paper_balance`` and adjusts on every closed trade.
     """
 
     def __init__(self, paper_balance: float = 10_000.0) -> None:
@@ -252,7 +237,7 @@ class PaperBybitClient:
         symbol:         str,
         raise_on_error: bool = False,
     ) -> Optional[float]:
-        """Return current mark price from the public Bybit API."""
+        """Return the current market price (yfinance)."""
         return _fetch_mark_price(symbol)
 
     async def set_trading_stop(
@@ -264,8 +249,7 @@ class PaperBybitClient:
         tp_trigger_by:  str             = "MarkPrice",
         raise_on_error: bool            = False,
     ) -> "OrderResult":
-        """Update SL/TP on the in-memory position (no exchange call)."""
-        from bybit_client import OrderResult
+        """Update SL/TP on the in-memory position (no broker call)."""
         with self._lock:
             pos = self._positions.get(symbol)
             if pos is not None:
@@ -444,3 +428,7 @@ class PaperBybitClient:
                     "sl_price":  sl_price,
                     "leverage":  1.0,
                 }
+
+
+# Backward-compat alias (pre-equity-migration name).
+PaperBybitClient = PaperBrokerClient

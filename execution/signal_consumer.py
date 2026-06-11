@@ -36,7 +36,7 @@ from state_store import StateStore
 
 logger = logging.getLogger(__name__)
 
-# BULL / BEAR → Bybit side string
+# BULL / BEAR → broker side string
 _DIRECTION_TO_SIDE: dict[str, str] = {
     "BULL": "Buy",
     "BEAR": "Sell",

@@ -269,7 +269,7 @@ class LiveTradingApp:
                     lbl.pack(pady=(0, 6))
                     return lbl
 
-                self_inner._st_balance      = _stat(0, "Balance (USDT)")
+                self_inner._st_balance      = _stat(0, "Account Balance")
                 self_inner._st_pnl          = _stat(1, "Daily P&L")
                 self_inner._st_positions    = _stat(2, "Open Positions")
                 self_inner._st_orders       = _stat(3, "Orders (today)")
@@ -330,7 +330,7 @@ class LiveTradingApp:
                     mt_row1, width=92, height=26,
                     fg_color=_BG1, border_color=_BG3,
                     text_color=_T1, font=("Arial", 10),
-                    placeholder_text="BTCUSDT")
+                    placeholder_text="SPY")
                 self_inner._mt_asset_entry.pack(side="left", padx=(0, 6))
 
                 ctk.CTkLabel(mt_row1, text="Side:", font=("Arial", 9),
@@ -434,8 +434,8 @@ class LiveTradingApp:
                     return lbl
 
                 self_inner._calc_qty_lbl    = _calc_card(0, "Qty")
-                self_inner._calc_margin_lbl = _calc_card(1, "Margin (USDT)")
-                self_inner._calc_risk_lbl   = _calc_card(2, "Risk (USDT)")
+                self_inner._calc_margin_lbl = _calc_card(1, "Margin")
+                self_inner._calc_risk_lbl   = _calc_card(2, "Risk")
                 self_inner._calc_rr_lbl     = _calc_card(3, "R:R Ratio")
 
                 self_inner._calc_detail_lbl = ctk.CTkLabel(
@@ -610,7 +610,7 @@ class LiveTradingApp:
 
                 self_inner._exec_log_handler = _ExecLogHandler(self_inner._exec_log)
                 self_inner._exec_log_handler.setLevel(logging.DEBUG)
-                for _nm in ("bybit_client", "execution_engine", "signal_consumer",
+                for _nm in ("paper_client", "execution_engine", "signal_consumer",
                             "order_manager", "risk_manager", "live_bridge",
                             "state_store", "QuantBot.LiveTrading"):
                     logging.getLogger(_nm).addHandler(self_inner._exec_log_handler)
@@ -1576,48 +1576,23 @@ class LiveTradingApp:
                     self_inner._do_paper_connect()
                     return
 
-                key    = os.environ.get("BYBIT_API_KEY",    "").strip()
-                secret = os.environ.get("BYBIT_API_SECRET", "").strip()
-                if not key or not secret:
-                    self_inner._tlog(
-                        "BYBIT_API_KEY / BYBIT_API_SECRET not set", "err")
-                    return
-
-                self_inner._t_connect_btn.configure(text="…", state="disabled")
-                net = "testnet" if self_inner._testnet else "mainnet"
-                self_inner._tlog(f"Connecting to Bybit {net}…")
-
-                def _worker():
-                    try:
-                        from async_loop import run_sync
-                        from bybit_client import AsyncBybitClient, BybitConfig
-                        from state_store import StateStore
-                        cfg    = BybitConfig(api_key=key, api_secret=secret,
-                                             testnet=self_inner._testnet)
-                        client = AsyncBybitClient(cfg)
-                        ok     = run_sync(client.ping())
-                        if ok:
-                            store = StateStore()
-                            self_inner.after(0, self_inner._on_connect_ok,
-                                             client, store, key)
-                        else:
-                            self_inner.after(0, self_inner._on_connect_fail,
-                                             "Ping failed — check API keys")
-                    except Exception as exc:
-                        self_inner.after(0, self_inner._on_connect_fail,
-                                         str(exc))
-
-                threading.Thread(target=_worker, daemon=True).start()
+                # No live broker is configured (Bybit removed in the equity
+                # migration; no replacement selected). Live connect is blocked
+                # until a reviewed broker client exists.
+                self_inner._tlog(
+                    "Δεν υπάρχει συνδεδεμένος broker — μόνο Paper mode είναι "
+                    "διαθέσιμο.", "err")
+                return
 
             def _do_paper_connect(self_inner):
                 self_inner._t_connect_btn.configure(text="…", state="disabled")
                 self_inner._tlog("Paper mode — connecting…")
                 try:
-                    from paper_client import PaperBybitClient
+                    from paper_client import PaperBrokerClient
                     from state_store import StateStore
                     paper_bal = float(
                         self_inner._live_trade_config.get("paper_balance", 10_000.0))
-                    client = PaperBybitClient(paper_balance=paper_bal)
+                    client = PaperBrokerClient(paper_balance=paper_bal)
                     store  = StateStore("paper_trading_state.db")
                     self_inner._on_connect_ok(client, store, "PAPER")
                     self_inner.restore_paper_from_waterfall(client)
@@ -1683,7 +1658,7 @@ class LiveTradingApp:
                 self_inner._t_status_lbl.configure(
                     text="● Disconnected  —  click Connect in the sidebar",
                     text_color=_T3)
-                self_inner._tlog("Disconnected from Bybit", "warn")
+                self_inner._tlog("Disconnected", "warn")
                 # Clear perp risk panel
                 self_inner.after(0, self_inner._reset_perp_risk_widgets)
 
@@ -1803,11 +1778,13 @@ class LiveTradingApp:
                             risk_config  = rc,
                         )
                     else:
+                        # Live path: no broker is configured — build_execution_engine
+                        # raises unless an explicit broker client is injected.
                         from live_bridge import build_execution_engine
                         engine = build_execution_engine(
-                            testnet     = self_inner._testnet,
-                            risk_config = rc,
-                            db_path     = "trading_state.db",
+                            broker_client = None,
+                            risk_config   = rc,
+                            db_path       = "trading_state.db",
                         )
                     engine._allow_reverse   = cfg["allow_reverse"]
                     self_inner._exec_engine = engine
@@ -1863,7 +1840,7 @@ class LiveTradingApp:
                     client = self_inner._trade_client
                     try:
                         # ── Core account data ──────────────────────────────────
-                        # Trade client (AsyncBybitClient / PaperBybitClient) is
+                        # Trade client (PaperBrokerClient) is
                         # async; dispatch each call on the shared loop.
                         bal = run_sync(client.get_wallet_balance_usdt())
 
@@ -1924,47 +1901,10 @@ class LiveTradingApp:
                                      OrderStatus.REJECTED, OrderStatus.ERROR),
                                 )[:20]
 
-                        # ── Perp-specific: margin ratio from unified account ───
-                        # Only available for live BybitClient (not paper mode)
+                        # Perp margin-ratio / funding telemetry was Bybit-only;
+                        # removed with the Bybit client (no broker connected).
                         margin_ratio = None
-                        if hasattr(client, "_call"):
-                            try:
-                                raw_bal = client._call(
-                                    client._session.get_wallet_balance,
-                                    accountType="UNIFIED")
-                                acct = raw_bal.get("list", [{}])[0]
-                                total_mm = float(
-                                    acct.get("totalMaintenanceMargin") or 0)
-                                total_eq = float(
-                                    acct.get("totalEquity") or 0)
-                                if total_eq > 0:
-                                    margin_ratio = round(
-                                        total_mm / total_eq * 100, 2)
-                            except Exception:
-                                pass
-
-                        # ── Perp-specific: ticker (mark price + funding) ───────
-                        # Only available for live BybitClient (not paper mode)
                         ticker_data: dict = {}
-                        if hasattr(client, "_call"):
-                            symbol_for_ticker = (
-                                positions[0].symbol if positions else "BTCUSDT")
-                            try:
-                                raw_t = client._call(
-                                    client._session.get_tickers,
-                                    category="linear",
-                                    symbol=symbol_for_ticker)
-                                tlist = raw_t.get("list", [])
-                                if tlist:
-                                    t = tlist[0]
-                                    ticker_data = {
-                                        "symbol":           symbol_for_ticker,
-                                        "mark_price":       float(t.get("markPrice")       or 0),
-                                        "funding_rate":     float(t.get("fundingRate")     or 0),
-                                        "next_funding_ts":  int(t.get("nextFundingTime")   or 0),
-                                    }
-                            except Exception:
-                                pass
 
                         # ── Cache under lock ───────────────────────────────────
                         with self_inner._data_lock:
@@ -2385,7 +2325,7 @@ class LiveTradingApp:
                         pass
 
                 if self_inner._exec_log_handler:
-                    for _nm in ("bybit_client", "execution_engine",
+                    for _nm in ("paper_client", "execution_engine",
                                 "signal_consumer", "order_manager",
                                 "risk_manager", "live_bridge",
                                 "state_store", "QuantBot.LiveTrading"):

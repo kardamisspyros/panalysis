@@ -10,7 +10,7 @@
 # Usage    : Rscript portfolio_analytics.R
 #            — or interactively: source("portfolio_analytics.R")
 #            — or with custom paths:
-#              run_analytics("my_trades.csv", series_type = "daily", scale = 365)
+#              run_analytics("my_trades.csv", series_type = "daily", scale = 252)
 # =============================================================================
 
 
@@ -111,7 +111,7 @@ load_trades <- function(path) {
 #              Annualisation scale = actual trades/year (computed below).
 #   "daily"  — trades aggregated into daily bucket returns.
 #              Better for Sharpe / Sortino (standard denominator).
-#              Annualisation scale = 365 for crypto, 252 for equities.
+#              Annualisation scale = 252 (equity trading days/year).
 
 build_return_series <- function(df, series_type = c("trade", "daily")) {
   series_type    <- match.arg(series_type)
@@ -486,7 +486,7 @@ run_analytics <- function(csv_path    = CSV_PATH,
   # 2. Annualisation factor
   if (is.null(scale)) {
     if (series_type == "daily") {
-      scale <- 365L   # crypto trades 365 days/year
+      scale <- 252L   # equities trade ~252 days/year
     } else {
       scale <- infer_scale(df)
       message(sprintf("Auto-computed annualisation scale: %d trades/year", scale))

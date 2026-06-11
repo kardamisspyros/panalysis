@@ -270,7 +270,7 @@ def main() -> None:
 
     # ── Import QuantBotApp ────────────────────────────────────────────────────
     # Importing 'main' does NOT launch the app (the if __name__ == "__main__"
-    # block is skipped).  BybitBridge / TelegramNotifier / SignalLogger all
+    # block is skipped).  MarketDataBridge / TelegramNotifier / SignalLogger all
     # initialise cleanly with missing credentials — they simply make no
     # network calls until explicitly asked.
     try:

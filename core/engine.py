@@ -173,17 +173,6 @@ def _eval_op(val: float, op: str, target: float) -> bool:
 # in the sentiment score, so a +2 counts twice as much as a +1.
 _SCORE_INDICATORS = frozenset({"StochRSI"})
 
-# Bybit linear/crypto symbols are quoted in these (e.g. BTCUSDT); stock tickers
-# (AAPL, MSFT, BRK-B) are not. Used to pick the day-change reference: crypto →
-# rolling 24h, stocks → open of the current session.
-_CRYPTO_QUOTES = ("USDT", "USDC", "USD", "PERP")
-
-
-def _is_crypto_symbol(sym: str) -> bool:
-    """True for Bybit-style crypto symbols, False for stock tickers."""
-    return str(sym).upper().endswith(_CRYPTO_QUOTES)
-
-
 def _or_chain(pairs) -> bool:
     """AND-chain with OR-pair collapsing over (condition_met, logic_op) pairs."""
     if not pairs:
@@ -1909,51 +1898,24 @@ class BotEngineMixin:
     # ─────────────────────────────────────────────────────────────────────────
 
     def fetch_live_trades(self):
-        """Fetch closed P&L history from Bybit and populate the Live Trades tab."""
-        try:
-            symbol = self.lt_symbol_entry.get().strip().upper() or None
-            limit  = max(1, int(self.lt_limit_entry.get()))
-        except Exception:
-            symbol, limit = None, 200
+        """Closed-trade history requires a connected broker — none is configured.
 
-        self.update_status(f"Live Trades: fetching{'  ' + symbol if symbol else ' all assets'}…")
-
-        def _worker():
-            df = self.bridge.get_closed_pnl(symbol=symbol, limit=limit)
-            self.after(0, _done, df)
-
-        def _done(df):
-            if df is None or df.empty:
-                self.lt_summary_lbl.configure(
-                    text="Δεν βρέθηκαν trades — έλεγξε API keys ή σύμβολο.",
-                    text_color="#dc3545")
-                self._lt_populate(None)
-                return
-
-            closed   = len(df)
-            wins     = int((df["net_pnl"] > 0).sum())
-            losses   = int((df["net_pnl"] < 0).sum())
-            win_rate = round(wins / closed * 100, 1) if closed else 0.0
-            total_net   = round(df["net_pnl"].sum(), 2)
-            total_fees  = round(df["fees_est"].sum(), 2)
-            total_gross = round(df["gross_pnl"].sum(), 2)
-            net_color   = "#28a745" if total_net >= 0 else "#dc3545"
-
-            summary = (
-                f"Trades: {closed}  |  Win Rate: {win_rate}%  ({wins}W / {losses}L)  |  "
-                f"Gross P&L: {total_gross:+.2f} USDT  |  "
-                f"Fees: {total_fees:+.2f} USDT  |  "
-                f"Net P&L: {total_net:+.2f} USDT"
-            )
-            self._lt_last_df = df
-            self.lt_summary_lbl.configure(text=summary, text_color=net_color)
-            self._lt_populate(df)
-            self.update_status(f"Live Trades: {closed} trades loaded — Net {total_net:+.2f} USDT")
-
-        threading.Thread(target=_worker, daemon=True).start()
+        The Bybit data source was removed in the equity migration; a future
+        broker client can re-populate this tab through the same `_lt_populate`
+        path.
+        """
+        self.lt_summary_lbl.configure(
+            text="Δεν υπάρχει συνδεδεμένος broker — το ιστορικό trades δεν είναι διαθέσιμο.",
+            text_color="#888888")
+        self._lt_populate(None)
+        self.update_status("Live Trades: no broker connected.")
 
     def refresh_live_positions(self):
-        """Fetch open Bybit positions and update the Live Trades → Open Positions section."""
+        """Refresh the Live Trades → Open Positions section (paper mode only).
+
+        Live-broker positions require a connected broker; none is configured
+        after the equity migration, so the non-paper path shows an empty table.
+        """
         from datetime import datetime as _dt
         symbol = None
         try:
@@ -2008,7 +1970,8 @@ class BotEngineMixin:
                         })
                     df = _pd.DataFrame(rows)
             else:
-                df = self.bridge.get_open_positions(symbol=symbol)
+                # No broker connected — live positions unavailable.
+                df = _pd.DataFrame()
 
             if df is not None and not df.empty:
                 # Round-trip fee = 2 × taker_fee% × notional (entry + exit)
@@ -2073,47 +2036,6 @@ class BotEngineMixin:
         df.to_csv(path, index=False, encoding="utf-8-sig")
         self.update_status(f"Live Trades: εξήχθησαν {len(df)} trades → {path}")
 
-    def fetch_bybit_fee_rate(self):
-        """Fetch the actual taker fee rate from Bybit and fill the Taker Fee field."""
-        assets = self.get_asset_list()
-        symbol = assets[0] if assets else "BTCUSDT"
-        self.update_status(f"Fetching fee rate for {symbol}…")
-
-        def _worker():
-            rates = self.bridge.get_fee_rates(symbol)
-            self.after(0, _done, rates)
-
-        def _done(rates: dict):
-            taker = rates.get("taker", 0.0)
-            maker = rates.get("maker", 0.0)
-            if taker > 0:
-                self.sbt_taker_fee_entry.delete(0, "end")
-                self.sbt_taker_fee_entry.insert(0, str(taker))
-                self.update_status(
-                    f"Bybit fee rates — Taker: {taker}%  Maker: {maker}%")
-            else:
-                self.update_status("Could not fetch fee rate — check API keys.")
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def fetch_bybit_balance(self):
-        """Fetch live USDT balance from Bybit and fill the Capital field."""
-        self.update_status("Fetching Bybit wallet balance…")
-
-        def _worker():
-            balance = self.bridge.get_usdt_balance()
-            self.after(0, _done, balance)
-
-        def _done(balance: float):
-            if balance > 0:
-                self.sbt_capital_entry.delete(0, "end")
-                self.sbt_capital_entry.insert(0, f"{balance:.2f}")
-                self.update_status(f"Bybit balance: {balance:.2f} USDT")
-            else:
-                self.update_status("Could not fetch balance — check API keys.")
-
-        threading.Thread(target=_worker, daemon=True).start()
-
     def run_strategy_backtest_threaded(self):
         """Start a strategy backtest in a background thread."""
         try:
@@ -2147,7 +2069,6 @@ class BotEngineMixin:
                 capital_usdt = max(0.0, float(self.sbt_capital_entry.get()))
             except Exception:
                 capital_usdt = 0.0
-            include_funding = self.sbt_funding_var.get() == 1
             compound = getattr(self, "sbt_compound_var", None)
             compound = compound.get() == 1 if compound else False
             try:
@@ -2178,7 +2099,6 @@ class BotEngineMixin:
         sbt_tf_weights = None  # TF weight optimizer removed
         self.sbt_run_btn.configure(state="disabled", text="⏳ Running…")
         cost_label = (f"  Fee:{taker_fee}% Lev:{leverage}x"
-                      f"{' +Funding' if include_funding else ''}"
                       if taker_fee > 0 else "")
         self.update_status(f"Strategy BT: fetching {asset} [{tf}]{cost_label}…")
 
@@ -2202,15 +2122,9 @@ class BotEngineMixin:
 
                 cache = {}
 
-                # Fetch funding history once for the full period if requested
+                # Funding costs are a perpetual-futures concept — not applicable
+                # to equities; run_backtest treats None as "no funding".
                 funding_df = None
-                if taker_fee > 0 and include_funding:
-                    try:
-                        funding_df = self.bridge.get_funding_history(asset)
-                        logger.info("Funding history: %d records for %s",
-                                    len(funding_df), asset)
-                    except Exception as fe:
-                        logger.warning("Funding fetch failed: %s", fe)
 
                 if tf == "Aligned":
                     tf1 = tf1_snap
@@ -2906,22 +2820,14 @@ class BotEngineMixin:
                 _df_price = data_cache.get((sym, tf))
                 if _df_price is not None and not _df_price.empty and len(_df_price) >= 2:
                     price_val = float(_df_price["Close"].iloc[-1])
-                    if _is_crypto_symbol(sym):
-                        # Crypto trades 24/7 → rolling 24-hour change.
-                        target_time = datetime.now(ZoneInfo("Europe/Athens")).replace(tzinfo=None) - timedelta(hours=24)
-                        diffs = (_df_price["Time"] - target_time).abs()
-                        ref_price = float(_df_price["Close"].iloc[diffs.idxmin()])
-                        if ref_price != 0:
-                            day_change = (price_val - ref_price) / ref_price * 100
-                    else:
-                        # Stocks → change from the open of the most recent
-                        # session (the first bar sharing the last bar's date).
-                        last_date = _df_price["Time"].iloc[-1].date()
-                        same_day  = _df_price[_df_price["Time"].dt.date == last_date]
-                        if not same_day.empty:
-                            day_open = float(same_day["Open"].iloc[0])
-                            if day_open != 0:
-                                day_change = (price_val - day_open) / day_open * 100
+                    # Change from the open of the most recent session
+                    # (the first bar sharing the last bar's date).
+                    last_date = _df_price["Time"].iloc[-1].date()
+                    same_day  = _df_price[_df_price["Time"].dt.date == last_date]
+                    if not same_day.empty:
+                        day_open = float(same_day["Open"].iloc[0])
+                        if day_open != 0:
+                            day_change = (price_val - day_open) / day_open * 100
             except Exception:
                 pass
 

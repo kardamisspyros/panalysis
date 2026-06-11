@@ -79,7 +79,7 @@ class CandleCache:
     bridge : object
         Anything exposing ``get_prices(symbol, interval, limit, start_date=...)``
         returning a DataFrame with a 'Time' column plus OHLCV (the
-        data_bridge.BybitBridge contract).
+        data_bridge.MarketDataBridge contract).
     db_path : Path | str, optional
         Override the SQLite file location (mainly for tests).
     """

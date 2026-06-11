@@ -1,6 +1,6 @@
 import streamlit as st
 import app_paths  # noqa: F401  — installs source-package paths before first-party imports
-from data_bridge import BybitBridge
+from data_bridge import MarketDataBridge
 import plotly.graph_objects as go
 
 st.set_page_config(page_title="QuantBuilder UI", layout="wide")
@@ -8,10 +8,10 @@ st.set_page_config(page_title="QuantBuilder UI", layout="wide")
 st.title("📈 No-Code Trading Bridge")
 
 # Sidebar for controls
-symbol = st.sidebar.text_input("Asset Symbol", value="BTCUSDT")
+symbol = st.sidebar.text_input("Asset Symbol", value="SPY")
 timeframe = st.sidebar.selectbox("Timeframe", ["1", "5", "15", "60", "D"])
 
-bridge = BybitBridge()
+bridge = MarketDataBridge()
 data = bridge.get_prices(symbol=symbol, interval=timeframe)
 
 # Display the data

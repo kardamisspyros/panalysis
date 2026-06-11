@@ -20,7 +20,7 @@ import app_paths  # noqa: F401  — installs source-package paths before first-p
 
 import customtkinter as ctk
 import r_analytics_bridge
-from data_bridge import BybitBridge
+from data_bridge import MarketDataBridge
 from Telegram_notifier import TelegramNotifier
 from signal_logger import SignalLogger
 from ui_builder import UIBuilderMixin
@@ -56,7 +56,7 @@ class QuantBotApp(ctk.CTk, UIBuilderMixin, BotEngineMixin, ChartingMixin):
         gc.disable()
         self._gc_after_id = self.after(2000, self._collect_garbage)
 
-        self.bridge        = BybitBridge()
+        self.bridge        = MarketDataBridge()
         self.notifier      = TelegramNotifier()
         self.signal_logger = SignalLogger()
         self.rules_list              = []

@@ -1,7 +1,7 @@
 """
 test_execution.py
 =================
-Unit tests and testnet integration tests for the execution stack.
+Unit tests for the execution stack (mocked broker client).
 
 Scenarios covered
 -----------------
@@ -12,16 +12,8 @@ Scenarios covered
   TestPartialFill         partial fill tracked; second poll completes to FILLED
   TestRiskRejection       daily loss limit, max positions, leverage cap, SL distance
 
-  TestTestnetIntegration  live testnet calls (skipped unless env vars are present)
-
-Run unit tests only:
-    pytest test_execution.py -v -m "not integration"
-
-Run testnet integration:
-    $env:BYBIT_API_KEY    = "your-key"
-    $env:BYBIT_API_SECRET = "your-secret"
-    $env:BYBIT_TESTNET    = "true"
-    pytest test_execution.py -v -m integration
+Run:
+    pytest test_execution.py -v
 """
 
 import os
@@ -30,7 +22,7 @@ import time
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 
-from bybit_client import BybitClient, BybitConfig, OrderResult
+from broker_types import OrderResult
 from execution_engine import ExecutionEngine
 from order_manager import OrderManager, OrderStatus
 from risk_manager import RiskConfig, RiskManager
@@ -50,7 +42,7 @@ QTY      = 0.001
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Raw Bybit response builders
+# Raw broker response builders
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _raw_filled(qty: float = QTY, price: float = PRICE) -> dict:
@@ -58,7 +50,7 @@ def _raw_filled(qty: float = QTY, price: float = PRICE) -> dict:
         "orderStatus": "Filled",
         "cumExecQty":  str(qty),
         "avgPrice":    str(price),
-        "orderId":     "bybit-oid-1",
+        "orderId":     "order-001",
     }
 
 def _raw_partial(qty: float, price: float = PRICE) -> dict:
@@ -66,7 +58,7 @@ def _raw_partial(qty: float, price: float = PRICE) -> dict:
         "orderStatus": "PartiallyFilled",
         "cumExecQty":  str(qty),
         "avgPrice":    str(price),
-        "orderId":     "bybit-oid-1",
+        "orderId":     "order-001",
     }
 
 def _raw_new() -> dict:
@@ -74,7 +66,7 @@ def _raw_new() -> dict:
         "orderStatus": "New",
         "cumExecQty":  "0",
         "avgPrice":    "0",
-        "orderId":     "bybit-oid-1",
+        "orderId":     "order-001",
     }
 
 
@@ -85,7 +77,7 @@ def _raw_new() -> dict:
 @pytest.fixture
 def mock_client():
     """
-    Happy-path Bybit mock.
+    Happy-path broker-client mock.
     - Balance: 10 000 USDT
     - Daily PnL: 0 (no losses today)
     - Consecutive losses: 0
@@ -94,13 +86,12 @@ def mock_client():
     - cancel_order: succeeds
     """
     client = MagicMock()
-    client._cfg = BybitConfig(api_key="testkey", api_secret="testsecret", testnet=True)
-    # Client methods are async (AsyncBybitClient interface) — use AsyncMock so
+    # Client methods are async (broker client interface) — use AsyncMock so
     # `await client.<m>()` resolves to the configured return_value/side_effect.
     client.get_wallet_balance_usdt = AsyncMock(return_value=10_000.0)
     client.get_closed_pnl          = AsyncMock(return_value=0.0)
     client.get_closed_pnl_list     = AsyncMock(return_value=[])   # 0 consecutive losses
-    client.place_order      = AsyncMock(return_value=OrderResult(success=True, order_id="bybit-oid-1"))
+    client.place_order      = AsyncMock(return_value=OrderResult(success=True, order_id="order-001"))
     client.get_order_status = AsyncMock(return_value=OrderResult(success=True, raw=_raw_filled()))
     client.cancel_order     = AsyncMock(return_value=OrderResult(success=True))
     client.set_trading_stop = AsyncMock(return_value=OrderResult(success=True))
@@ -135,7 +126,7 @@ def risk_cfg():
 @pytest.fixture
 def stack(mock_client, store, risk_cfg):
     """
-    Fully wired execution stack with a mocked BybitClient.
+    Fully wired execution stack with a mocked broker client.
     Returns (engine, consumer, orders, risk, store, mock_client).
     """
     orders   = OrderManager(mock_client, store,
@@ -561,95 +552,5 @@ class TestRiskRejection:
         client.place_order.assert_not_called()
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Testnet integration — skipped unless API keys are present
-# ─────────────────────────────────────────────────────────────────────────────
-
-_HAS_KEYS = bool(
-    os.environ.get("BYBIT_API_KEY") and
-    os.environ.get("BYBIT_API_SECRET")
-)
-
-
-@pytest.mark.integration
-@pytest.mark.skipif(not _HAS_KEYS,
-                    reason="BYBIT_API_KEY / BYBIT_API_SECRET not set")
-class TestTestnetIntegration:
-    """
-    Runs against the real Bybit testnet.
-    Requires:
-        $env:BYBIT_API_KEY    = "..."
-        $env:BYBIT_API_SECRET = "..."
-        $env:BYBIT_TESTNET    = "true"   (default)
-
-    All orders are either limit orders far from market price (won't fill)
-    or are explicitly cancelled before the test ends.
-    """
-
-    @pytest.fixture(autouse=True)
-    def client(self):
-        self._client = BybitClient(BybitConfig.from_env())
-
-    def test_ping_and_auth(self):
-        """Verify API keys are valid and testnet is reachable."""
-        assert self._client.ping(), "Ping failed — check API keys and BYBIT_TESTNET=true"
-
-    def test_balance_readable(self):
-        balance = self._client.get_wallet_balance_usdt()
-        assert balance is not None, "Balance query returned None"
-        assert balance >= 0, f"Unexpected balance: {balance}"
-
-    def test_place_limit_and_cancel(self, tmp_path):
-        """
-        Place a low-price limit buy (won't fill on testnet), verify it appears
-        in open orders, then cancel it.  Net effect: zero open orders left.
-        """
-        from order_manager import TradeIntent
-        from signal_consumer import _make_idempotency_key
-
-        store  = StateStore(str(tmp_path / "integration.db"))
-        orders = OrderManager(self._client, store,
-                              market_fill_timeout=5.0,
-                              market_fill_poll_interval=0.5)
-
-        idem   = _make_idempotency_key(SYMBOL, "BULL_INTEG", time.time())
-        intent = TradeIntent(
-            symbol          = SYMBOL,
-            side            = "Buy",
-            qty             = 0.001,
-            idempotency_key = idem,
-            order_type      = "Limit",
-            price           = 10_000.0,   # far below market — will not fill
-            source          = "integration_test",
-        )
-
-        try:
-            result = orders.submit(intent)
-            assert result.success, f"submit failed: {result.error_msg}"
-            assert result.record is not None
-
-            # Verify open on exchange
-            open_orders = self._client.get_open_orders(symbol=SYMBOL)
-            assert open_orders.success
-            order_ids = [o.order_link_id for o in open_orders.orders]
-            record = store.get_order(idem)
-            assert record["order_link_id"] in order_ids, \
-                "Submitted order not found in exchange open orders"
-
-        finally:
-            # Always cancel to leave exchange clean
-            rec = store.get_order(idem)
-            if rec and rec["status"] not in (
-                    OrderStatus.CANCELLED, OrderStatus.FILLED, OrderStatus.REJECTED):
-                cancel = self._client.cancel_order(
-                    symbol        = SYMBOL,
-                    order_link_id = rec["order_link_id"],
-                )
-                assert cancel.success, f"Cleanup cancel failed: {cancel.error_msg}"
-            store.close()
-
-    def test_daily_pnl_readable(self):
-        """Daily PnL endpoint must return a number (zero is fine on fresh testnet)."""
-        from risk_manager import _today_midnight_utc_ms
-        pnl = self._client.get_closed_pnl(start_time_ms=_today_midnight_utc_ms())
-        assert pnl is not None, "get_closed_pnl returned None"
+# (Testnet integration tests removed with the Bybit client — no live broker
+#  is configured. Unit tests above cover the full execution stack via mocks.)

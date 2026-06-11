@@ -40,7 +40,7 @@ import sys as _sys
 _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # repo root
 import app_paths  # noqa: F401  — installs source-package paths for standalone run
 from constants import COLOR_BEAR, COLOR_BULL
-from data_bridge import BybitBridge
+from data_bridge import MarketDataBridge
 
 _PNF_JSON_PATH = app_paths.PROJECT_ROOT / "pnf_signal.json"
 _PNF_JSON_TMP  = app_paths.PROJECT_ROOT / "pnf_signal_temp.json"
@@ -213,7 +213,7 @@ class PnFEngine:
         ----------
         df : pd.DataFrame
             Must contain ['Time', 'Open', 'High', 'Low', 'Close'] and at
-            least 2 rows (as returned by BybitBridge.get_prices).
+            least 2 rows (as returned by MarketDataBridge.get_prices).
 
         Returns
         -------
@@ -1509,7 +1509,7 @@ def main() -> None:
                 "1": "1m", "5": "5m", "15": "15m", "30": "30m",
                 "60": "1h", "240": "4h", "D": "1D",
             }[x],
-            help="Candle interval passed to BybitBridge.get_prices()",
+            help="Candle interval passed to MarketDataBridge.get_prices()",
         )
 
         candle_limit = st.number_input(
@@ -1613,7 +1613,7 @@ def main() -> None:
             f"Fetching {int(candle_limit):,} candles — "
             f"{selected_symbol} [{selected_interval}] …"
         ):
-            df_raw = BybitBridge().get_prices(
+            df_raw = MarketDataBridge().get_prices(
                 symbol=selected_symbol,
                 interval=selected_interval,
                 limit=int(candle_limit),

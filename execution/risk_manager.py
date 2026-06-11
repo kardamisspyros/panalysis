@@ -17,7 +17,7 @@ Design principles
 -----------------
 - Pure gate: evaluate() is the only entry point. It is called by the layer
   above (SignalConsumer / ExecutionEngine). It never places or modifies orders.
-- Read-only access to BybitClient (balance + closed PnL queries only).
+- Read-only access to the broker client (balance + closed PnL queries only).
 - Read-only access to StateStore (open position count + cooldown check).
 - All API results are cached with a short TTL to avoid per-signal API spam.
 - Every rejection carries a human-readable reason for the audit log.
@@ -38,7 +38,6 @@ from typing import TYPE_CHECKING, Optional
 
 import aiofiles
 
-from bybit_client import BybitClient
 from quant_overlay import _meta_step
 from state_store import StateStore
 
@@ -248,7 +247,7 @@ class RiskManager:
         self,
         config: RiskConfig,
         store:  StateStore,
-        client: BybitClient,
+        client,
     ) -> None:
         self._cfg    = config
         self._store  = store
@@ -290,9 +289,9 @@ class RiskManager:
             3.  SL distance                       (local)
             4.  Asset cooldown                    (StateStore)
             5.  Open position count               (StateStore)
-            6.  Account balance fetch             (Bybit API, cached)
-            7.  Daily loss limit                  (Bybit API, cached)
-            8.  Consecutive loss circuit-breaker  (Bybit API, cached)
+            6.  Account balance fetch             (broker client, cached)
+            7.  Daily loss limit                  (broker client, cached)
+            8.  Consecutive loss circuit-breaker  (broker client, cached)
             9.  Position sizing & notional caps   (local, uses balance)
 
         ``price_df`` — optional OHLCV DataFrame for the signal's asset.
@@ -609,7 +608,7 @@ class RiskManager:
         remaining = self._cfg.asset_cooldown_seconds - elapsed
         return max(0.0, remaining)
 
-    # ── Bybit API queries (with TTL cache + asyncio.Lock per field) ───────────
+    # ── Broker client queries (with TTL cache + asyncio.Lock per field) ───────
 
     async def _get_balance(self) -> Optional[float]:
         """Return USDT equity, refreshing the cache if stale.

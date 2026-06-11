@@ -18,7 +18,7 @@ Responsibilities
 - Provide sync_order() so the Reconciler can refresh any order on demand.
 
 This module has NO knowledge of signals or strategy.
-It only knows: "execute this trade intent on Bybit."
+It only knows: "execute this trade intent via the broker client."
 """
 
 from __future__ import annotations
@@ -30,13 +30,6 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from bybit_client import (
-    BybitClient,
-    BybitAuthError,
-    BybitBadParamsError,
-    BybitClientError,
-    BybitTransientError,
-)
 from state_store import StateStore
 
 logger = logging.getLogger(__name__)
@@ -66,8 +59,10 @@ class OrderStatus:
     })
 
 
-# Bybit orderStatus → internal OrderStatus
-_BYBIT_STATUS: dict[str, str] = {
+# Broker raw orderStatus → internal OrderStatus (generic; broker TBD).
+# The paper client emits "Filled"; the remaining entries cover the common
+# lifecycle states most broker APIs report.
+_BROKER_STATUS: dict[str, str] = {
     "Created":         OrderStatus.SUBMITTED,
     "New":             OrderStatus.OPEN,
     "PartiallyFilled": OrderStatus.PARTIALLY_FILLED,
@@ -205,9 +200,9 @@ class SubmitResult:
 
 def _make_order_link_id(idempotency_key: str) -> str:
     """
-    Derive a Bybit-safe order_link_id from an arbitrary idempotency key.
+    Derive a broker-safe order_link_id from an arbitrary idempotency key.
 
-    Bybit accepts up to 36 alphanumeric chars (plus - _ .).
+    Order link ids are capped at 36 alphanumeric chars (plus - _ .).
     SHA-256 hex is [0-9a-f], so 36 chars is safe and collision-resistant
     for our trade volume.
     """
@@ -216,10 +211,10 @@ def _make_order_link_id(idempotency_key: str) -> str:
 
 def _parse_fill(raw: dict) -> tuple[float, Optional[float], str]:
     """
-    Extract (filled_qty, avg_fill_price, bybit_status) from a raw order dict.
+    Extract (filled_qty, avg_fill_price, broker_status) from a raw order dict.
     Returns safe defaults when fields are absent or empty.
     """
-    bybit_status    = raw.get("orderStatus", "")
+    broker_status    = raw.get("orderStatus", "")
     filled_qty      = float(raw.get("cumExecQty") or raw.get("cumExecValue") or 0)
     avg_fill_price  = None
     avg_raw         = raw.get("avgPrice") or raw.get("cumExecValue")
@@ -228,7 +223,7 @@ def _parse_fill(raw: dict) -> tuple[float, Optional[float], str]:
             avg_fill_price = float(avg_raw)
         except (ValueError, TypeError):
             pass
-    return filled_qty, avg_fill_price, bybit_status
+    return filled_qty, avg_fill_price, broker_status
 
 
 # ── Order Manager ─────────────────────────────────────────────────────────────
@@ -239,10 +234,10 @@ class OrderManager:
 
     Parameters
     ----------
-    client          : BybitClient instance (already authenticated).
+    client          : broker client instance (async client interface).
     store           : StateStore instance.
     market_fill_timeout : Seconds to wait for a market order fill confirmation.
-                          Market orders usually fill in < 500ms on Bybit;
+                          Market orders usually fill quickly;
                           5s is a generous ceiling.
     market_fill_poll_interval : How often (seconds) to poll during the wait.
     on_fill         : Optional callback(record: OrderRecord) fired on FILLED.
@@ -251,7 +246,7 @@ class OrderManager:
 
     def __init__(
         self,
-        client:                      BybitClient,
+        client,
         store:                       StateStore,
         market_fill_timeout:         float = 5.0,
         market_fill_poll_interval:   float = 0.5,
@@ -269,7 +264,7 @@ class OrderManager:
 
     async def submit(self, intent: TradeIntent) -> SubmitResult:
         """
-        Submit a TradeIntent to Bybit.
+        Submit a TradeIntent to the broker.
 
         Flow
         ----
@@ -277,7 +272,7 @@ class OrderManager:
         2. Check StateStore for an existing order with the same idempotency_key.
            If one is in a blocking state, return it without hitting the exchange.
         3. Write a PENDING record to StateStore.
-        4. Send the order to Bybit via BybitClient.
+        4. Send the order to the broker client.
         5. On success:
            - Update record to SUBMITTED with exchange_id.
            - For Market orders: poll until FILLED or timeout.
@@ -522,7 +517,7 @@ class OrderManager:
         """
         Poll the exchange until a market order is FILLED or the timeout elapses.
 
-        Market orders on Bybit almost always fill in < 200ms for liquid pairs.
+        Market orders almost always fill quickly for liquid symbols.
         The timeout (default 5s) exists only as a safety net.
         If the poll exhausts without a fill, the record is left as SUBMITTED
         and the Reconciler will clean it up on the next sync cycle.
@@ -542,8 +537,8 @@ class OrderManager:
                 await asyncio.sleep(self._mf_interval)
                 continue
 
-            filled_qty, avg_price, bybit_status = _parse_fill(result.raw)
-            new_status = _BYBIT_STATUS.get(bybit_status, current_status)
+            filled_qty, avg_price, broker_status = _parse_fill(result.raw)
+            new_status = _BROKER_STATUS.get(broker_status, current_status)
 
             if new_status == OrderStatus.FILLED:
                 self._store.update_fill(
@@ -565,7 +560,7 @@ class OrderManager:
                     from_status = current_status,
                     to_status   = new_status,
                     closed_at   = time.time(),
-                    error_msg   = f"Unexpected terminal status: {bybit_status}",
+                    error_msg   = f"Unexpected terminal status: {broker_status}",
                 )
                 logger.warning(
                     "Market order reached terminal status %s  key=%s",
@@ -606,8 +601,8 @@ class OrderManager:
             order_link_id = order_link_id,
         )
         if result.success:
-            _, _, bybit_status = _parse_fill(result.raw)
-            new_status = _BYBIT_STATUS.get(bybit_status, OrderStatus.OPEN)
+            _, _, broker_status = _parse_fill(result.raw)
+            new_status = _BROKER_STATUS.get(broker_status, OrderStatus.OPEN)
             self._store.transition(
                 idempotency_key,
                 from_status = OrderStatus.SUBMITTED,
@@ -621,9 +616,9 @@ class OrderManager:
         current_status:  str,
         raw:             dict,
     ) -> None:
-        """Apply a raw Bybit order dict to the local StateStore."""
-        filled_qty, avg_price, bybit_status = _parse_fill(raw)
-        new_status = _BYBIT_STATUS.get(bybit_status, current_status)
+        """Apply a raw broker order dict to the local StateStore."""
+        filled_qty, avg_price, broker_status = _parse_fill(raw)
+        new_status = _BROKER_STATUS.get(broker_status, current_status)
 
         if new_status == current_status and filled_qty == 0:
             return  # nothing changed

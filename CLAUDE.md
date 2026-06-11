@@ -1,7 +1,9 @@
 # No-Code Quant Bot v3.6 — Architecture Constitution
 
 ## Identity
-Personal cryptocurrency trading signal generator. Bybit markets. Desktop GUI.
+Personal trading signal generator. Equity markets, indices, commodities
+(yfinance data; no live broker — Bybit removed 2026-06-11, Freedom24 cancelled).
+Desktop GUI.
 Entry: main.py (primary), app.py (Streamlit/optional), launcher.py (wrapper).
 
 ---
@@ -10,10 +12,11 @@ Entry: main.py (primary), app.py (Streamlit/optional), launcher.py (wrapper).
 
 ### Layer 1: Python — Execution & UI
 **Owns:** API routing, order management, live risk control, CustomTkinter UI, asyncio I/O.
-**Files:** main.py, engine.py, data_bridge.py, risk_manager.py, execution_engine.py,
-           live_bridge.py, ui_builder.py, indicators.py, Telegram_notifier.py,
-           signal_logger.py, state_store.py, paper_client.py, bybit_client.py
-**Libraries:** customtkinter, pandas, pybit, asyncio, sqlite3, aiohttp
+**Files:** main.py, engine.py, data_bridge.py (MarketDataBridge, yfinance-only),
+           risk_manager.py, execution_engine.py, live_bridge.py, ui_builder.py,
+           indicators.py, Telegram_notifier.py, signal_logger.py, state_store.py,
+           paper_client.py, broker_types.py
+**Libraries:** customtkinter, pandas, yfinance, asyncio, sqlite3, aiohttp
 
 ### Layer 2: R — Quantitative Analytics (Offline Only)
 **Owns:** Backtesting, signal validation, regime detection, portfolio optimization.
@@ -64,7 +67,7 @@ references across the project stay valid.)
 - .env — credentials, never committed.
 
 ### 5. Security Review Trigger
-After any change to: execution_engine.py, bybit_client.py, risk_manager.py,
+After any change to: execution_engine.py, risk_manager.py,
 live_bridge.py, signal_consumer.py, order_manager.py — Claude MUST invoke
 .claude/agents/security-reviewer.md before reporting the task as complete.
 The review's ❌ FAIL items must be resolved in the same session.

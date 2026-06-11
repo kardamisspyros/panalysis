@@ -979,10 +979,10 @@ class UIBuilderMixin:
 
         _lbl(_hdr_l, "ASSETS")
         self.asset_entry = ctk.CTkEntry(
-            _hdr_l, placeholder_text="BTCUSDT, ETHUSDT",
+            _hdr_l, placeholder_text="AAPL, MSFT, SPY",
             width=190, **_en(), font=("Arial", 11))
         self.asset_entry.pack(side="left")
-        self.asset_entry.insert(0, "BTCUSDT")
+        self.asset_entry.insert(0, "SPY")
 
         _lbl(_hdr_l, "LIMIT")
         self.limit_entry = ctk.CTkEntry(
@@ -1888,25 +1888,12 @@ class UIBuilderMixin:
         self.sbt_taker_fee_entry = ctk.CTkEntry(cfg, width=60, **_en())
         self.sbt_taker_fee_entry.insert(0, "0.055")
         self.sbt_taker_fee_entry.grid(row=2, column=1, padx=(0,2), pady=(0,6))
-        ctk.CTkButton(cfg, text="↻", width=28, height=24, font=("Arial", 11),
-                      **_btn(), command=self.fetch_bybit_fee_rate
-                      ).grid(row=2, column=2, padx=(0,6), pady=(0,6))
 
-        ctk.CTkLabel(cfg, text="Capital (USDT):", font=("Arial", 10),
+        ctk.CTkLabel(cfg, text="Capital:", font=("Arial", 10),
                      text_color=_T3).grid(row=2, column=3, padx=(0,2), pady=(0,6), sticky="e")
         self.sbt_capital_entry = ctk.CTkEntry(cfg, width=80, **_en())
         self.sbt_capital_entry.insert(0, "1000")
         self.sbt_capital_entry.grid(row=2, column=4, padx=(0,2), pady=(0,6))
-        ctk.CTkButton(cfg, text="↻", width=28, height=24, font=("Arial", 11),
-                      **_btn(), command=self.fetch_bybit_balance
-                      ).grid(row=2, column=5, padx=(0,8), pady=(0,6))
-
-        self.sbt_funding_var = ctk.IntVar(value=0)
-        ctk.CTkCheckBox(cfg, text="Include Funding Rate",
-                        variable=self.sbt_funding_var, font=("Arial", 10),
-                        fg_color=_GRN, hover_color=_GRN2,
-                        text_color=_T1).grid(
-            row=2, column=6, columnspan=3, padx=(0,10), pady=(0,6), sticky="w")
 
         # Row 3: Compound Capital
         self.sbt_compound_var = ctk.IntVar(value=0)
@@ -3141,7 +3128,7 @@ class UIBuilderMixin:
                          text_color=_T2).pack(side="left", padx=(10, 2), pady=9)
 
         _tlbl("Symbol:")
-        self.pnf_symbol_var = ctk.StringVar(value="BTCUSDT")
+        self.pnf_symbol_var = ctk.StringVar(value="SPY")
         ctk.CTkEntry(tb, textvariable=self.pnf_symbol_var,
                      width=90, **_en()).pack(side="left", padx=(0, 8))
 
@@ -3876,7 +3863,7 @@ class UIBuilderMixin:
                 text_color=_RED)
             return
 
-        symbol    = self.pnf_symbol_var.get().strip().upper() or "BTCUSDT"
+        symbol    = self.pnf_symbol_var.get().strip().upper() or "SPY"
         interval  = self.pnf_interval_var.get()
         method    = self.pnf_method_var.get()
         source    = self.pnf_source_var.get()
@@ -3915,7 +3902,7 @@ class UIBuilderMixin:
             reversal = max(1, int(self.pnf_reversal_var.get() or 3))
         except ValueError:
             return
-        symbol   = self.pnf_symbol_var.get().strip().upper() or "BTCUSDT"
+        symbol   = self.pnf_symbol_var.get().strip().upper() or "SPY"
         interval = self.pnf_interval_var.get()
         self._pnf_run_engine(
             self._pnf_df_cache, symbol, interval,
@@ -3947,8 +3934,8 @@ class UIBuilderMixin:
                     ind_name, params, fetch_key) -> None:
         """Background thread: fetch OHLCV → cache → engine → schedule draw."""
         try:
-            from data_bridge import BybitBridge
-            df = BybitBridge().get_prices(
+            from data_bridge import MarketDataBridge
+            df = MarketDataBridge().get_prices(
                 symbol=symbol, interval=interval, limit=limit)
 
             if df is None or df.empty:
@@ -3974,8 +3961,7 @@ class UIBuilderMixin:
                 self._pnf_draw(result, df, symbol, interval,
                                reversal, source, ind_name, params)
                 # Provider cap notice: yfinance limits intraday history (1h ≈ 730d),
-                # so a stock can return fewer bars than requested. Crypto with a
-                # short listing history triggers the same honest warning.
+                # so a symbol can return fewer bars than requested.
                 if len(df) < limit:
                     self._pnf_wcfg(self._pnf_status_lbl,
                         text=(f"⚠️ {len(df)} μπάρες φορτώθηκαν — ζητήθηκαν {limit} "
@@ -4009,7 +3995,7 @@ class UIBuilderMixin:
             return
         if self._pnf_df_cache is not None and not self._pnf_live_fetching:
             self._pnf_live_fetching = True
-            symbol = self.pnf_symbol_var.get().strip().upper() or "BTCUSDT"
+            symbol = self.pnf_symbol_var.get().strip().upper() or "SPY"
             import threading
             threading.Thread(
                 target=self._pnf_live_fetch,
@@ -4019,14 +4005,12 @@ class UIBuilderMixin:
         self._pnf_live_after = self.after(4000, self._pnf_live_tick)
 
     def _pnf_live_fetch(self, symbol: str) -> None:
-        """Background thread: get the current ticker price via Bybit, then schedule inject."""
+        """Background thread: get the current price via yfinance, then schedule inject."""
         try:
-            from data_bridge import BybitBridge
-            session = BybitBridge()._get_session()
-            resp = session.get_tickers(category="linear", symbol=symbol)
-            if resp.get("retCode") == 0 and resp["result"]["list"]:
-                price = float(resp["result"]["list"][0]["lastPrice"])
-                self.after(0, lambda p=price: self._pnf_live_inject(p))
+            import yfinance as yf
+            price = yf.Ticker(symbol).fast_info.last_price
+            if price is not None and price > 0:
+                self.after(0, lambda p=float(price): self._pnf_live_inject(p))
         except Exception as exc:
             logger.warning("P&F live fetch error: %s", exc)
         finally:
@@ -4295,7 +4279,7 @@ class UIBuilderMixin:
         if not fresh:
             return
 
-        symbol   = self.pnf_symbol_var.get().strip().upper() or "BTCUSDT"
+        symbol   = self.pnf_symbol_var.get().strip().upper() or "SPY"
         interval = self.pnf_interval_var.get()
 
         _price_map = {(cx, lb): py for cx, lb, py in zip(p_x, p_lab, p_y)}
