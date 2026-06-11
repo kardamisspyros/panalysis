@@ -1322,7 +1322,7 @@ class UIBuilderMixin:
         for col_text, col_w in [
             ("Asset", 110), ("TF", 55), ("Signal", 180),
             ("MTF %", 85), ("STF %", 85), ("ADX", 75),
-            ("Gate", 75), ("Size×", 65), ("Win Prob%", 80),
+            ("Size×", 65), ("Win Prob%", 80),
         ]:
             ctk.CTkLabel(sig_hdr, text=col_text, width=col_w,
                          font=("Arial", 11, "bold"),
@@ -1353,7 +1353,6 @@ class UIBuilderMixin:
         self.builder_tabview.pack(fill="both", expand=True)
 
         self.tab_waterfall = self.builder_tabview.add("🌊 Waterfall")
-        self.tab_gate      = self.builder_tabview.add("🚪 Gate Rules")
         self.tab_mtf_bhv   = self.builder_tabview.add("📈 MTF Behavior")
 
         # Waterfall sub-tab
@@ -1393,30 +1392,6 @@ class UIBuilderMixin:
             self.tab_waterfall, fg_color=_BG2)
         self.rules_container.pack(pady=3, fill="both", expand=True, padx=6)
         self._fix_scroll_region(self.rules_container)
-
-        # Gate Rules sub-tab
-        ctk.CTkLabel(self.tab_gate, text="Gate Rules",
-                     font=("Arial", 15, "bold"), text_color=_T1).pack(pady=(8, 0))
-        ctk.CTkLabel(self.tab_gate,
-                     text="Prerequisites — direction controls which signal side is blocked on fail.",
-                     font=("Arial", 10), text_color=_T3).pack(pady=(0, 4))
-
-        gate_hdr = ctk.CTkFrame(self.tab_gate, fg_color=_BG3, corner_radius=4)
-        gate_hdr.pack(fill="x", padx=6, pady=(2, 0))
-        for ht, hw in [("Active", 42), ("Ind. TF", 60), ("Indicator", 118),
-                       ("Params", 78), ("Op", 60), ("Value", 68), ("Signal", 76)]:
-            ctk.CTkLabel(gate_hdr, text=ht, width=hw,
-                         font=("Arial", 10, "bold"),
-                         text_color=_T2).pack(side="left", padx=3, pady=4)
-
-        ctk.CTkButton(self.tab_gate, text="+ Add Gate Rule",
-                      **_btn(), width=150,
-                      command=self.add_gate_rule_ui).pack(pady=5)
-
-        self.gate_rules_container = ctk.CTkScrollableFrame(
-            self.tab_gate, fg_color=_BG2)
-        self.gate_rules_container.pack(pady=3, fill="both", expand=True, padx=6)
-        self._fix_scroll_region(self.gate_rules_container)
 
         # MTF Behavior sub-tab
         ctk.CTkLabel(self.tab_mtf_bhv, text="MTF Behavior Rules",
@@ -2381,111 +2356,6 @@ class UIBuilderMixin:
                 self.rules_list.remove(rule)
                 break
 
-    # ── Gate rule row ──────────────────────────────────────────────────────────
-    def add_gate_rule_ui(self, saved_data=None):
-        row = ctk.CTkFrame(self.gate_rules_container, fg_color=_BG3, corner_radius=4)
-        row.pack(fill="x", padx=4, pady=2)
-
-        logic_var   = ctk.StringVar(value="AND")
-        gate_tf_var = ctk.StringVar(value="5")
-        dir_var     = ctk.StringVar(value="BOTH")
-        source_var  = ctk.StringVar(value="Close")
-
-        ctk.CTkButton(row, text="✕", width=26, height=26,
-                      fg_color=_RED2, hover_color=_RED, text_color=_T1,
-                      command=lambda r=row: self.remove_gate_rule(r)
-                      ).pack(side="right", padx=(3, 5))
-
-        signal_label = ctk.CTkLabel(row, text="—", width=76,
-                                    font=("Arial", 11, "bold"), text_color=_T3)
-        signal_label.pack(side="right", padx=3)
-
-        ctk.CTkButton(
-            row, text="⚙", width=26, height=26,
-            fg_color=_BG2, hover_color="#d5d5d5", text_color=_T2,
-            command=lambda lv=logic_var, gtv=gate_tf_var, dv=dir_var:
-                self._open_gate_advanced_modal(lv, gtv, dv)
-        ).pack(side="right", padx=3)
-
-        active_cb = ctk.CTkCheckBox(row, text="", width=32,
-                                     checkbox_width=16, checkbox_height=16,
-                                     fg_color=_GRN, hover_color=_GRN2,
-                                     checkmark_color=_T1)
-        active_cb.select()
-        active_cb.pack(side="left", padx=(5, 3))
-
-        tf = ctk.CTkOptionMenu(row, values=_TF_VALUES, width=58, **_om())
-        tf.pack(side="left", padx=3)
-
-        ind = ctk.CTkOptionMenu(row, values=_IND_VALUES, width=118, **_om())
-        ind.pack(side="left", padx=3)
-
-        params = ctk.CTkEntry(row, placeholder_text="Params", width=78, **_en())
-        params.pack(side="left", padx=3)
-
-        # Auto-fill defaults when the indicator changes
-        def _gate_ind_changed(name, _p=params):
-            _p.delete(0, "end")
-            _p.insert(0, _IND_DEFAULT_PARAMS.get(name, ""))
-        ind.configure(command=_gate_ind_changed)
-
-        op = ctk.CTkOptionMenu(row, values=[">", "<", "=="], width=58, **_om())
-        op.pack(side="left", padx=3)
-
-        val = ctk.CTkEntry(row, placeholder_text="Value", width=68, **_en())
-        val.pack(side="left", padx=3)
-
-        ctk.CTkLabel(row, text="Src:", font=("Arial", 10),
-                     text_color=_T3, width=28).pack(side="left", padx=(6, 0))
-        ctk.CTkOptionMenu(row, values=["Close", "Open", "High", "Low", "HL2", "HLC3", "OHLC4"],
-                          variable=source_var, width=74, height=26, **_om(),
-                          font=("Arial", 10)).pack(side="left", padx=(2, 3))
-
-        if saved_data:
-            if saved_data.get("active", 1) == 1:
-                active_cb.select()
-            else:
-                active_cb.deselect()
-            tf.set(saved_data.get("tf",         "15"))
-            _ind_name = saved_data.get("ind", "RSI")
-            ind.set(_ind_name)
-            _raw_params = saved_data.get("params", "")
-            if not _raw_params:
-                _raw_params = _IND_DEFAULT_PARAMS.get(_ind_name, "")
-            params.delete(0, "end")
-            params.insert(0, _raw_params)
-            op.set(saved_data.get("op",         ">"))
-            val.delete(0, "end")
-            val.insert(0, saved_data.get("val",     "0"))
-            logic_var.set(saved_data.get("logic",    "AND"))
-            gate_tf_var.set(saved_data.get("gate_tf", "5"))
-            dir_var.set(saved_data.get("direction",   "BOTH"))
-            source_var.set(saved_data.get("source",   "Close"))
-        else:
-            params.insert(0, _IND_DEFAULT_PARAMS.get("RSI", "14"))
-
-        self.gate_rules_list.append({
-            "active":    active_cb,
-            "tf":        tf,
-            "ind":       ind,
-            "params":    params,
-            "op":        op,
-            "val":       val,
-            "logic":     logic_var,
-            "gate_tf":   gate_tf_var,
-            "direction": dir_var,
-            "source":    source_var,
-            "signal_label": signal_label,
-            "frame":     row,
-        })
-
-    def remove_gate_rule(self, frame):
-        for rule in self.gate_rules_list:
-            if rule["frame"] == frame:
-                rule["frame"].destroy()
-                self.gate_rules_list.remove(rule)
-                break
-
     # ── MTF Behavior rule row ─────────────────────────────────────────────────
     def add_mtf_behavior_rule_ui(self, saved_data=None):
         row = ctk.CTkFrame(self.mtf_bhv_container, fg_color=_BG3, corner_radius=4)
@@ -2608,39 +2478,6 @@ class UIBuilderMixin:
                                variable=scope_var, width=200).pack(side="left")
 
         ctk.CTkFrame(card, height=6, fg_color="transparent").pack()
-
-        ctk.CTkButton(modal, text="Close", width=120, **_btn(),
-                      command=modal.destroy).pack(pady=(0, 14))
-
-    def _open_gate_advanced_modal(self, logic_var, gate_tf_var, dir_var):
-        modal = ctk.CTkToplevel(self)
-        modal.title("Gate Rule — Advanced")
-        modal.geometry("310x230")
-        modal.resizable(False, False)
-        modal.configure(fg_color=_BG1)
-        modal.grab_set()
-        modal.lift()
-
-        ctk.CTkLabel(modal, text="Advanced Gate Parameters",
-                     font=("Arial", 13, "bold"),
-                     text_color=_T1).pack(anchor="w", pady=(14, 8), padx=16)
-
-        card = ctk.CTkFrame(modal, fg_color=_BG2, corner_radius=8)
-        card.pack(fill="x", padx=16, pady=(0, 10))
-
-        for label, var, vals in [
-            ("Logic:",     logic_var,   ["AND", "OR"]),
-            ("Gate TF:",   gate_tf_var, _TF_VALUES),
-            ("Direction:", dir_var,     ["BOTH", "BULL", "BEAR"]),
-        ]:
-            _r = ctk.CTkFrame(card, fg_color="transparent")
-            _r.pack(fill="x", padx=12, pady=5)
-            ctk.CTkLabel(_r, text=label, font=("Arial", 11),
-                         text_color=_T2, width=90).pack(side="left")
-            ctk.CTkOptionMenu(_r, values=vals, variable=var,
-                              width=110, **_om()).pack(side="left")
-
-        ctk.CTkFrame(card, height=4, fg_color="transparent").pack()
 
         ctk.CTkButton(modal, text="Close", width=120, **_btn(),
                       command=modal.destroy).pack(pady=(0, 14))
@@ -2773,23 +2610,8 @@ class UIBuilderMixin:
                 "live":   r["live"].get() if "live" in r else 0,
                 "scope":  r["scope"].get() if "scope" in r else "BOTH",
                 "source": r["source"].get() if "source" in r else "Close",
-                "gate": 0, "gate_tf": "5",
             }
             for r in self.rules_list
-        ]
-        gate_data = [
-            {
-                "active":    r["active"].get(),    "tf":     r["tf"].get(),
-                "ind":       r["ind"].get(),        "params": r["params"].get(),
-                "op":        r["op"].get(),          "val":    r["val"].get(),
-                "logic":     r["logic"].get(),       "sync":   0,
-                "locked":    0,
-                "gate":      1,
-                "gate_tf":   r["gate_tf"].get(),
-                "direction": r["direction"].get() if "direction" in r else "BOTH",
-                "source":    r["source"].get() if "source" in r else "Close",
-            }
-            for r in self.gate_rules_list
         ]
         _qcfg: QuantConfig = getattr(self, "_quant_cfg", QuantConfig())
         _meta_p0_live    = float(self.meta_p0_slider.get())
@@ -2843,7 +2665,7 @@ class UIBuilderMixin:
         ]
         strategy_data = {
             "meta": meta,
-            "rules": waterfall_data + gate_data,
+            "rules": waterfall_data,
             "mtf_behavior": bhv_data,
         }
         path.write_text(json.dumps(strategy_data, indent=2), encoding="utf-8")
@@ -2859,7 +2681,7 @@ class UIBuilderMixin:
             self.update_status("❌ Select a valid strategy first!")
             return
 
-        if self.rules_list or self.gate_rules_list:
+        if self.rules_list:
             if not messagebox.askyesno(
                     "Confirm Load",
                     f"Loading '{name}' will replace your current rules.\n"
@@ -2869,10 +2691,6 @@ class UIBuilderMixin:
         for rule in self.rules_list:
             rule["frame"].destroy()
         self.rules_list = []
-
-        for rule in self.gate_rules_list:
-            rule["frame"].destroy()
-        self.gate_rules_list = []
 
         for rule in self.mtf_behavior_rules_list:
             rule["frame"].destroy()
@@ -2951,14 +2769,12 @@ class UIBuilderMixin:
         else:
             rules = raw
 
-        wf_count = gate_count = 0
+        wf_count = 0
         for item in rules:
             if item.get("gate", 0) == 1:
-                self.add_gate_rule_ui(item)
-                gate_count += 1
-            else:
-                self.add_rule_ui(item)
-                wf_count += 1
+                continue  # legacy gate rules in old strategy JSONs — feature removed
+            self.add_rule_ui(item)
+            wf_count += 1
 
         bhv_count = 0
         if isinstance(raw, dict):
@@ -2966,12 +2782,12 @@ class UIBuilderMixin:
                 self.add_mtf_behavior_rule_ui(item)
                 bhv_count += 1
 
-        logger.info("Strategy loaded: %s (%d wf + %d gate + %d mtf_behavior)",
-                    name, wf_count, gate_count, bhv_count)
+        logger.info("Strategy loaded: %s (%d wf + %d mtf_behavior)",
+                    name, wf_count, bhv_count)
         self._last_loaded_strategy = name
         self.update_status(
             f"✅ Loaded: {name}  "
-            f"({wf_count} waterfall + {gate_count} gate + {bhv_count} MTF behavior rules)")
+            f"({wf_count} waterfall + {bhv_count} MTF behavior rules)")
 
     # ── Signal History ─────────────────────────────────────────────────────────
     def refresh_history(self):
@@ -3210,7 +3026,7 @@ class UIBuilderMixin:
         for col_text, col_w in [
             ("Asset", 120), ("TF", 55), ("Strategy", 158),
             ("Signal", 178), ("MTF %", 86), ("STF %", 86),
-            ("ADX", 70), ("Gate", 70), ("Price", 90), ("24h%", 72),
+            ("ADX", 70), ("Price", 90), ("24h%", 72),
         ]:
             ctk.CTkLabel(hdr, text=col_text, width=col_w,
                          font=("Arial", 11, "bold"),
@@ -3222,7 +3038,7 @@ class UIBuilderMixin:
         self.scanner_scroll.pack(fill="both", expand=True, padx=0, pady=0)
         self._fix_scroll_region(self.scanner_scroll)
 
-        self._scanner_rows:    dict = {}   # (symbol, tf) → {strategy_var, sig, mtf, stf, adx, gate, frame}
+        self._scanner_rows:    dict = {}   # (symbol, tf) → {strategy_var, sig, mtf, stf, adx, frame}
         self._scanner_entries: list = []   # [{"symbol": str, "tf": str}]
 
         # ── Add-asset footer ──────────────────────────────────────────────────
@@ -3382,8 +3198,6 @@ class UIBuilderMixin:
                                 font=("Arial", 11), text_color=_T3, anchor="center")
         adx_lbl  = ctk.CTkLabel(row, text="—", width=70,
                                 font=("Arial", 11), text_color=_T3, anchor="center")
-        gate_lbl  = ctk.CTkLabel(row, text="—", width=70,
-                                 font=("Arial", 11), text_color=_T3, anchor="center")
         price_lbl = ctk.CTkLabel(row, text="—", width=90,
                                  font=("Arial", 11), text_color=_T3, anchor="center")
         chg_lbl   = ctk.CTkLabel(row, text="—", width=72,
@@ -3393,7 +3207,6 @@ class UIBuilderMixin:
         mtf_lbl  .pack(side="left", padx=3)
         stf_lbl  .pack(side="left", padx=3)
         adx_lbl  .pack(side="left", padx=3)
-        gate_lbl .pack(side="left", padx=3)
         price_lbl.pack(side="left", padx=3)
         chg_lbl  .pack(side="left", padx=3)
 
@@ -3406,7 +3219,7 @@ class UIBuilderMixin:
         self._scanner_rows[key] = {
             "frame": row, "strategy_var": strat_var, "strat_menu": strat_menu,
             "sig": sig_lbl, "mtf": mtf_lbl, "stf": stf_lbl,
-            "adx": adx_lbl, "gate": gate_lbl, "price": price_lbl, "chg": chg_lbl,
+            "adx": adx_lbl, "price": price_lbl, "chg": chg_lbl,
         }
 
     def _scanner_remove_asset(self, key, row_frame):
@@ -3430,7 +3243,6 @@ class UIBuilderMixin:
             row["mtf"]  .configure(text="—", text_color=_T3)
             row["stf"]  .configure(text="—", text_color=_T3)
             row["adx"]  .configure(text="—", text_color=_T3)
-            row["gate"] .configure(text="—", text_color=_T3)
             row["price"].configure(text="—", text_color=_T3)
             row["chg"]  .configure(text="—", text_color=_T3)
         self.scanner_status_lbl.configure(text="States reset.")

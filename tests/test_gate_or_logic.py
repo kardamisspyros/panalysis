@@ -1,8 +1,7 @@
 """
-Test to verify OR chain logic consistency across:
-1. engine.py (_or_chain function used by live dashboard)
+Test to verify OR chain logic consistency:
+1. engine.py (_or_chain function used by live dashboard / ADX & MTF-behavior chains)
 2. charts.py (backtest visual - uses direct OR logic)
-3. Scanner (uses _check_gate_rules from engine.py)
 """
 
 import sys
@@ -147,9 +146,8 @@ if __name__ == "__main__":
         print("=" * 70)
         print("\nSummary:")
         print("✓ Live Dashboard (_or_chain) - VERIFIED")
-        print("✓ Scanner (_check_gate_rules) - VERIFIED (uses same _or_chain)")
         print("✓ Visual Backtest (vectorized OR) - VERIFIED (matches _or_chain logic)")
-        print("\nGate rules with OR operations work identically across all three systems.")
+        print("\nOR operations work identically across systems.")
         
     except AssertionError as e:
         print(f"❌ Test failed: {e}")

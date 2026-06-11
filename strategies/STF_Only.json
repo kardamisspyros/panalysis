@@ -22,9 +22,7 @@
       "sync": 0,
       "locked": 0,
       "live": 1,
-      "scope": "STF",
-      "gate": 0,
-      "gate_tf": "5"
+      "scope": "STF"
     },
     {
       "active": 1,
@@ -37,9 +35,7 @@
       "sync": 0,
       "locked": 0,
       "live": 1,
-      "scope": "STF",
-      "gate": 0,
-      "gate_tf": "5"
+      "scope": "STF"
     },
     {
       "active": 1,
@@ -52,9 +48,7 @@
       "sync": 0,
       "locked": 0,
       "live": 1,
-      "scope": "STF",
-      "gate": 0,
-      "gate_tf": "5"
+      "scope": "STF"
     }
   ],
   "mtf_behavior": []

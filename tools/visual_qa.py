@@ -139,7 +139,6 @@ def _make_event(scenario_name: str):
         engine_state       = EngineState.empty(),
         status_text        = s["status_text"],
         label_updates      = [],               # no rule-label updates needed
-        gate_label_updates = [],
         primary_data       = s.get("primary_data", {}),
         all_signals        = s["all_signals"],
         chart_df1          = None,             # skip chart rendering

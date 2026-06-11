@@ -45,9 +45,7 @@
       "locked": 0,
       "live": 1,
       "scope": "BOTH",
-      "source": "Close",
-      "gate": 0,
-      "gate_tf": "5"
+      "source": "Close"
     },
     {
       "active": 1,
@@ -61,9 +59,7 @@
       "locked": 0,
       "live": 1,
       "scope": "BOTH",
-      "source": "Close",
-      "gate": 0,
-      "gate_tf": "5"
+      "source": "Close"
     },
     {
       "active": 1,
@@ -77,9 +73,7 @@
       "locked": 0,
       "live": 1,
       "scope": "BOTH",
-      "source": "Close",
-      "gate": 0,
-      "gate_tf": "5"
+      "source": "Close"
     },
     {
       "active": 1,
@@ -93,9 +87,7 @@
       "locked": 0,
       "live": 1,
       "scope": "MTF",
-      "source": "OHLC4",
-      "gate": 0,
-      "gate_tf": "5"
+      "source": "OHLC4"
     },
     {
       "active": 1,
@@ -109,9 +101,7 @@
       "locked": 0,
       "live": 1,
       "scope": "BOTH",
-      "source": "Close",
-      "gate": 0,
-      "gate_tf": "5"
+      "source": "Close"
     },
     {
       "active": 1,
@@ -125,9 +115,7 @@
       "locked": 0,
       "live": 1,
       "scope": "MTF",
-      "source": "Close",
-      "gate": 0,
-      "gate_tf": "5"
+      "source": "Close"
     }
   ],
   "mtf_behavior": []

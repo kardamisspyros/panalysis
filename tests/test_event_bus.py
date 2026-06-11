@@ -11,7 +11,6 @@ import pytest
 from event_bus import EventBus
 from engine_events import (
     RuleSnapshot,
-    GateRuleSnapshot,
     MtfBehaviorRuleSnapshot,
     EngineState,
     WaterfallProgressEvent,
@@ -271,26 +270,6 @@ class TestRuleSnapshot:
         assert r.tf == "15"
 
 
-# ─── GateRuleSnapshot ────────────────────────────────────────────────────────
-
-class TestGateRuleSnapshot:
-    def test_frozen_prevents_mutation(self):
-        r = GateRuleSnapshot(
-            active=1, tf="15", ind="RSI", params="14",
-            op=">", val="50", logic="AND",
-        )
-        with pytest.raises(Exception):
-            r.active = 0  # type: ignore[misc]
-
-    def test_defaults_applied_correctly(self):
-        r = GateRuleSnapshot(
-            active=1, tf="15", ind="RSI", params="14",
-            op=">", val="50", logic="AND",
-        )
-        assert r.gate_tf == "5"
-        assert r.direction == "BOTH"
-
-
 # ─── MtfBehaviorRuleSnapshot ─────────────────────────────────────────────────
 
 class TestMtfBehaviorRuleSnapshot:
@@ -384,7 +363,6 @@ class TestWaterfallResultEvent:
             engine_state=EngineState.empty(),
             status_text="BTCUSDT [15]: HOLDING BULL",
             label_updates=[],
-            gate_label_updates=[],
             primary_data={},
             all_signals={},
             chart_df1=None,

@@ -60,7 +60,6 @@ class QuantBotApp(ctk.CTk, UIBuilderMixin, BotEngineMixin, ChartingMixin):
         self.notifier      = TelegramNotifier()
         self.signal_logger = SignalLogger()
         self.rules_list              = []
-        self.gate_rules_list         = []
         self.mtf_behavior_rules_list = []
         self.is_live         = False
 
@@ -105,7 +104,7 @@ class QuantBotApp(ctk.CTk, UIBuilderMixin, BotEngineMixin, ChartingMixin):
 
     def _on_waterfall_result(self, ev: WaterfallResultEvent) -> None:
         self._apply_engine_state(ev.engine_state)
-        self._update_rule_labels(ev.label_updates, ev.gate_label_updates)
+        self._update_rule_labels(ev.label_updates)
         self._update_primary_scores(ev.primary_data)
         self._update_signal_rows(ev.all_signals)
         self._update_charts(ev)
@@ -121,14 +120,10 @@ class QuantBotApp(ctk.CTk, UIBuilderMixin, BotEngineMixin, ChartingMixin):
 
     # ── UI update helpers (called on main thread via bus drain) ───────────────
 
-    def _update_rule_labels(self, label_updates: list, gate_label_updates: list) -> None:
+    def _update_rule_labels(self, label_updates: list) -> None:
         for idx, text, color in label_updates:
             if idx < len(self.rules_list):
                 self.rules_list[idx]["signal_label"].configure(
-                    text=text, text_color=color)
-        for idx, text, color in gate_label_updates:
-            if idx < len(self.gate_rules_list):
-                self.gate_rules_list[idx]["signal_label"].configure(
                     text=text, text_color=color)
 
     def _update_primary_scores(self, primary_data: dict) -> None:
@@ -171,8 +166,6 @@ class QuantBotApp(ctk.CTk, UIBuilderMixin, BotEngineMixin, ChartingMixin):
                 mtf       = info["mtf"]
                 stf       = info["stf"]
                 adx       = info["adx"]
-                gate_bull = info.get("gate_bull", True)
-                gate_bear = info.get("gate_bear", True)
                 p_meta    = info.get("p_meta")   # B4: ML win-probability
 
                 sig_color = _disp_color(disp)
@@ -186,15 +179,6 @@ class QuantBotApp(ctk.CTk, UIBuilderMixin, BotEngineMixin, ChartingMixin):
                     adx_text, adx_color = "✅ Pass", "#26a69a"
                 else:
                     adx_text, adx_color = "❌ Fail", "#6c757d"
-
-                if gate_bull and gate_bear:
-                    gate_text, gate_color = "🟩 Pass", "#28a745"
-                elif not gate_bull and not gate_bear:
-                    gate_text, gate_color = "🟥 Fail", "#dc3545"
-                elif not gate_bull:
-                    gate_text, gate_color = "🟥 Bull", "#dc3545"
-                else:
-                    gate_text, gate_color = "🟥 Bear", "#dc3545"
 
                 if p_meta is None:
                     prob_text, prob_color = "—", "#555555"
@@ -210,7 +194,6 @@ class QuantBotApp(ctk.CTk, UIBuilderMixin, BotEngineMixin, ChartingMixin):
                          f"{mtf:+.1f}%", mtf_color,
                          f"{stf:+.1f}%", stf_color,
                          adx_text, adx_color,
-                         gate_text, gate_color,
                          prob_text, prob_color)
 
                 if key not in self._signal_rows:
@@ -237,9 +220,6 @@ class QuantBotApp(ctk.CTk, UIBuilderMixin, BotEngineMixin, ChartingMixin):
                     lbl_adx   = ctk.CTkLabel(
                         row, text=adx_text, width=75,
                         font=("Arial", 11), text_color=adx_color)
-                    lbl_gate  = ctk.CTkLabel(
-                        row, text=gate_text, width=75,
-                        font=("Arial", 11), text_color=gate_color)
                     lbl_size  = ctk.CTkLabel(
                         row, text="×—", width=65,
                         font=("Arial", 11), text_color="#aaaaaa")
@@ -253,7 +233,6 @@ class QuantBotApp(ctk.CTk, UIBuilderMixin, BotEngineMixin, ChartingMixin):
                     lbl_mtf  .pack(side="left", padx=4)
                     lbl_stf  .pack(side="left", padx=4)
                     lbl_adx  .pack(side="left", padx=4)
-                    lbl_gate .pack(side="left", padx=4)
                     lbl_size .pack(side="left", padx=4)
                     lbl_prob .pack(side="left", padx=4)
 
@@ -261,7 +240,7 @@ class QuantBotApp(ctk.CTk, UIBuilderMixin, BotEngineMixin, ChartingMixin):
                         "row": row,
                         "disp": lbl_disp, "mtf": lbl_mtf,
                         "stf": lbl_stf,   "adx": lbl_adx,
-                        "gate": lbl_gate, "size": lbl_size,
+                        "size": lbl_size,
                         "prob": lbl_prob,
                         "state": state,
                     }
@@ -273,7 +252,6 @@ class QuantBotApp(ctk.CTk, UIBuilderMixin, BotEngineMixin, ChartingMixin):
                         widgets["mtf"] .configure(text=f"{mtf:+.1f}%", text_color=mtf_color)
                         widgets["stf"] .configure(text=f"{stf:+.1f}%", text_color=stf_color)
                         widgets["adx"] .configure(text=adx_text,        text_color=adx_color)
-                        widgets["gate"].configure(text=gate_text,        text_color=gate_color)
                         widgets["prob"].configure(text=prob_text,        text_color=prob_color)
                         widgets["state"] = state
 

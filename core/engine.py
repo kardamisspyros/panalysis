@@ -19,7 +19,6 @@ from constants import (
 )
 from engine_events import (
     RuleSnapshot,
-    GateRuleSnapshot,
     MtfBehaviorRuleSnapshot,
     EngineState,
     WaterfallProgressEvent,
@@ -86,7 +85,7 @@ def _parse_strategy_config(strat_data: dict, fetch_candles: int, assets: list) -
 
     Keys match the subset of the global `snap` dict that differs per asset:
     threshold_tf1/tf2, trigger_tf1/tf2, entry_mode, filter_op, filter_val,
-    rules_snap, gate_rules_snap, and the fetch_requests set for the given assets.
+    rules_snap, and the fetch_requests set for the given assets.
     TF1/TF2 from the strategy file are included but callers may ignore them
     (global header TFs take precedence in the worker).
     """
@@ -115,36 +114,23 @@ def _parse_strategy_config(strat_data: dict, fetch_candles: int, assets: list) -
     tf2           = str(meta.get("chart_tf2", "15"))
 
     rules_snap: list[RuleSnapshot] = []
-    gate_rules_snap: list[GateRuleSnapshot] = []
     for r in rules_raw:
         if r.get("gate", 0) == 1:
-            gate_rules_snap.append(GateRuleSnapshot(
-                active    = int(r.get("active", 0)),
-                tf        = str(r.get("tf", tf1)),
-                ind       = str(r.get("ind", "")),
-                params    = str(r.get("params", "")),
-                op        = str(r.get("op", ">")),
-                val       = str(r.get("val", "50")),
-                logic     = str(r.get("logic", "AND")),
-                gate_tf   = str(r.get("gate_tf", tf1)),
-                direction = str(r.get("direction", "BOTH")),
-                source    = str(r.get("source", "Close")),
-            ))
-        else:
-            rules_snap.append(RuleSnapshot(
-                active = int(r.get("active", 0)),
-                tf     = str(r.get("tf", tf1)),
-                ind    = str(r.get("ind", "")),
-                params = str(r.get("params", "")),
-                op     = str(r.get("op", ">")),
-                val    = str(r.get("val", "50")),
-                logic  = str(r.get("logic", "AND")),
-                locked = int(r.get("locked", 0)),
-                sync   = int(r.get("sync", 0)),
-                live   = int(r.get("live", 0)),
-                scope  = str(r.get("scope", "BOTH")),
-                source = str(r.get("source", "Close")),
-            ))
+            continue  # legacy gate rules in old strategy JSONs — feature removed
+        rules_snap.append(RuleSnapshot(
+            active = int(r.get("active", 0)),
+            tf     = str(r.get("tf", tf1)),
+            ind    = str(r.get("ind", "")),
+            params = str(r.get("params", "")),
+            op     = str(r.get("op", ">")),
+            val    = str(r.get("val", "50")),
+            logic  = str(r.get("logic", "AND")),
+            locked = int(r.get("locked", 0)),
+            sync   = int(r.get("sync", 0)),
+            live   = int(r.get("live", 0)),
+            scope  = str(r.get("scope", "BOTH")),
+            source = str(r.get("source", "Close")),
+        ))
 
     tfs_to_check = [tf1, tf2]
     fetch_requests: set = set()
@@ -152,9 +138,6 @@ def _parse_strategy_config(strat_data: dict, fetch_candles: int, assets: list) -
         for _tf in tfs_to_check:
             fetch_requests.add((_a, _tf, fetch_candles))
         for _r in rules_snap:
-            if _r.active == 1:
-                fetch_requests.add((_a, _r.tf, fetch_candles))
-        for _r in gate_rules_snap:
             if _r.active == 1:
                 fetch_requests.add((_a, _r.tf, fetch_candles))
 
@@ -172,7 +155,6 @@ def _parse_strategy_config(strat_data: dict, fetch_candles: int, assets: list) -
         "tf2":            tf2,
         "tfs_to_check":   tfs_to_check,
         "rules_snap":     rules_snap,
-        "gate_rules_snap": gate_rules_snap,
         "fetch_requests": fetch_requests,
     }
 
@@ -296,28 +278,6 @@ class BotEngineMixin:
                 logger.debug("_snapshot_rules: skipped rule — %s", e)
         return snap
 
-    def _snapshot_gate_rules(self) -> list[GateRuleSnapshot]:
-        """Snapshot self.gate_rules_list to immutable GateRuleSnapshot objects.
-        Must be called on the main thread before spawning a worker."""
-        snap: list[GateRuleSnapshot] = []
-        for r in self.gate_rules_list:
-            try:
-                snap.append(GateRuleSnapshot(
-                    active    = r["active"].get(),
-                    tf        = r["tf"].get(),
-                    ind       = r["ind"].get(),
-                    params    = r["params"].get(),
-                    op        = r["op"].get(),
-                    val       = r["val"].get(),
-                    logic     = r["logic"].get() if "logic" in r else "AND",
-                    gate_tf   = r["gate_tf"].get() if "gate_tf" in r else "5",
-                    direction = r["direction"].get() if "direction" in r else "BOTH",
-                    source    = r["source"].get() if "source" in r else "Close",
-                ))
-            except Exception as e:
-                logger.debug("_snapshot_gate_rules: skipped rule — %s", e)
-        return snap
-
     def _snapshot_mtf_behavior_rules(self) -> list[MtfBehaviorRuleSnapshot]:
         """Snapshot self.mtf_behavior_rules_list to immutable dataclass objects.
         Must be called on the main thread before spawning a worker."""
@@ -383,7 +343,6 @@ class BotEngineMixin:
 
             entry_mode      = self.entry_mode_menu.get()
             rules_snap      = self._snapshot_rules()
-            gate_rules_snap = self._snapshot_gate_rules()
             fetch_candles   = max(limit + WARMUP_CANDLES, MIN_FETCH_CANDLES)
         except Exception as exc:
             logger.warning("restore_paper_from_waterfall: UI snapshot failed — %s", exc)
@@ -403,7 +362,6 @@ class BotEngineMixin:
                 df = self._build_mtf_sentiment_df(
                     asset, tf, fetch_candles, cache,
                     rules_snap=rules_snap,
-                    gate_rules_snap=gate_rules_snap,
                 )
                 if df.empty:
                     self.after(0, _dispatch, [f"Paper restore: no data for {asset} [{tf}]"])
@@ -623,7 +581,6 @@ class BotEngineMixin:
         tf: str,
         direction: str,
         rules_snap: list,
-        gate_rules_snap: list,
         data_cache: dict,
         limit: int,
     ) -> "float | None":
@@ -646,7 +603,7 @@ class BotEngineMixin:
             # Indicator warm-up still runs over the full cached history; only the tail is returned.
             _infer_limit = max(15, limit)
             df_scored = self._build_mtf_sentiment_df(
-                asset, tf, _infer_limit, data_cache, rules_snap, gate_rules_snap)
+                asset, tf, _infer_limit, data_cache, rules_snap)
             if df_scored.empty or len(df_scored) < 2:
                 return None
             fn = (ml.predict_proba_tf_bull if direction == "BULL"
@@ -841,56 +798,6 @@ class BotEngineMixin:
         return score, bull_count, opp_count, directional_rules, strength_confirmed, final_bull, final_bear
 
     # ─────────────────────────────────────────────────────────────────────────
-    # Gate rule evaluator — returns (gate_pass_bull, gate_pass_bear).
-    # Rules with direction="BULL" only block bull; "BEAR" only bear; "BOTH" blocks both.
-    # ─────────────────────────────────────────────────────────────────────────
-    def _check_gate_rules(self, asset, entry_tf, cache, gate_rules_snap=None,
-                          at_time=None):
-        bull_results = []
-        bear_results = []
-
-        _gate_src = gate_rules_snap if gate_rules_snap is not None else self._snapshot_gate_rules()
-        for rule in _gate_src:
-            if rule.active == 0:
-                continue
-            if rule.gate_tf != entry_tf:
-                continue
-
-            dir_val  = rule.direction
-            logic_op = rule.logic
-            use_tf   = rule.tf
-            df       = self._fetch_cached(cache, asset, use_tf, limit=WARMUP_CANDLES)
-            if df.empty:
-                if dir_val in ("BULL", "BOTH"):
-                    bull_results.append((False, logic_op))
-                if dir_val in ("BEAR", "BOTH"):
-                    bear_results.append((False, logic_op))
-                continue
-
-            df, col = self._add_indicators_rs(df, rule.ind, rule.params, getattr(rule, "source", "Close"), asset, use_tf, cache)
-            cache[(asset, use_tf)] = df
-
-            if at_time is None:
-                cur = df[col].iloc[-2]
-            else:
-                pos = self._row_for(cache, asset, use_tf, df, at_time)
-                if pos < 0:
-                    continue  # no closed bar yet at at_time
-                cur = df[col].iloc[pos]
-                if pd.isna(cur):
-                    continue
-            _val_str = rule.val
-            target = float(_val_str) if _val_str.strip() else 0.0
-            op     = rule.op
-            condition_met = _eval_op(cur, op, target)
-            if dir_val in ("BULL", "BOTH"):
-                bull_results.append((condition_met, logic_op))
-            if dir_val in ("BEAR", "BOTH"):
-                bear_results.append((condition_met, logic_op))
-
-        return _or_chain(bull_results), _or_chain(bear_results)
-
-    # ─────────────────────────────────────────────────────────────────────────
     # Verdict decision — shared by the live snapshot scan (_classify) and the
     # historical entry search (find_last_entry) so the two never drift.
     # ─────────────────────────────────────────────────────────────────────────
@@ -898,7 +805,6 @@ class BotEngineMixin:
     def _decide_verdict(*, entry_mode, trigger, filter_op, filter_val,
                         mtf_score, stf_score, directional_rules,
                         strength_confirmed, final_bull, final_bear,
-                        gate_pass_bull, gate_pass_bear,
                         bhv_pass_bull: bool = True, bhv_pass_bear: bool = True,
                         quant_overlay: Optional[QuantOverlay] = None,
                         overlay_result: Optional[OverlayResult] = None):
@@ -945,17 +851,17 @@ class BotEngineMixin:
 
         if entry_mode == "MTF Sentiment Crossover":
             wants_bull = (effective_score >= effective_trigger and adx_ok
-                          and filter_pass_bull and gate_pass_bull and bhv_pass_bull
+                          and filter_pass_bull and bhv_pass_bull
                           and hmm_gate_pass)
             wants_bear = (effective_score <= -effective_trigger and adx_ok
-                          and filter_pass_bear and gate_pass_bear and bhv_pass_bear
+                          and filter_pass_bear and bhv_pass_bear
                           and hmm_gate_pass)
         else:
             wants_bull = (directional_rules > 0 and final_bull and adx_ok
-                          and filter_pass_bull and gate_pass_bull and bhv_pass_bull
+                          and filter_pass_bull and bhv_pass_bull
                           and hmm_gate_pass)
             wants_bear = (directional_rules > 0 and final_bear and adx_ok
-                          and filter_pass_bear and gate_pass_bear and bhv_pass_bear
+                          and filter_pass_bear and bhv_pass_bear
                           and hmm_gate_pass)
 
         return "BULL" if wants_bull else "BEAR" if wants_bear else "NEUTRAL"
@@ -980,17 +886,13 @@ class BotEngineMixin:
             sym, enforce_tf=tf, context_tf=tf, cache=cache,
             respect_live=False, rules_snap=spec["rules_stf"], at_time=at_time)
 
-        gate_pass_bull, gate_pass_bear = self._check_gate_rules(
-            sym, tf, cache, gate_rules_snap=spec["gate_rules_snap"], at_time=at_time)
-
         verdict = self._decide_verdict(
             entry_mode=spec["entry_mode"], trigger=spec["trigger"],
             filter_op=spec["filter_op"], filter_val=spec["filter_val"],
             mtf_score=mtf_score, stf_score=stf_score,
             directional_rules=directional_rules,
             strength_confirmed=strength_confirmed,
-            final_bull=final_bull, final_bear=final_bear,
-            gate_pass_bull=gate_pass_bull, gate_pass_bear=gate_pass_bear)
+            final_bull=final_bull, final_bear=final_bear)
         return verdict, round(float(mtf_score), 2), round(float(stf_score), 2)
 
     def find_last_entry(self, sym, spec, cache, lookback_bars):
@@ -1116,7 +1018,6 @@ class BotEngineMixin:
             "entry_mode":      cfg["entry_mode"],
             "rules_mtf":       rules_mtf,
             "rules_stf":       rules_stf,
-            "gate_rules_snap": cfg["gate_rules_snap"],
         }
 
         # All timeframes the strategy touches — pre-loaded once per symbol from
@@ -1124,7 +1025,6 @@ class BotEngineMixin:
         # then only new bars are topped up on subsequent scans).
         needed_tfs = {tf}
         needed_tfs.update(r.tf for r in cfg["rules_snap"] if r.active == 1)
-        needed_tfs.update(r.tf for r in cfg["gate_rules_snap"] if r.active == 1)
 
         candle_cache = CandleCache(self.bridge)
 
@@ -1208,7 +1108,7 @@ class BotEngineMixin:
     # Returns (pass_bull, pass_bear).  Empty list → (True, True).
     # ─────────────────────────────────────────────────────────────────────────
     def _check_mtf_behavior_rules(self, asset, tf, data_cache, scored_cache,
-                                   mtf_snap=None, rules_snap=None, gate_rules_snap=None):
+                                   mtf_snap=None, rules_snap=None):
         bull_results = []
         bear_results = []
         _mtf_src = mtf_snap if mtf_snap is not None else self._snapshot_mtf_behavior_rules()
@@ -1237,7 +1137,7 @@ class BotEngineMixin:
             skey = (asset, tf)
             if skey not in scored_cache:
                 scored_cache[skey] = self._build_mtf_sentiment_df(
-                    asset, tf, lookback + 50, data_cache, rules_snap, gate_rules_snap)
+                    asset, tf, lookback + 50, data_cache, rules_snap)
             sdf = scored_cache[skey]
 
             if sdf.empty or len(sdf) < 2:
@@ -1268,13 +1168,11 @@ class BotEngineMixin:
 
     # ─────────────────────────────────────────────────────────────────────────
     # Collect per-rule signal labels for the Strategy Builder "Signal" column.
-    # Returns (waterfall_labels, gate_labels) — both are {idx: (text, color)}.
+    # Returns waterfall_labels — {idx: (text, color)}.
     # ─────────────────────────────────────────────────────────────────────────
-    def _collect_rule_labels(self, asset, cache, rules_snap=None, gate_rules_snap=None):
+    def _collect_rule_labels(self, asset, cache, rules_snap=None):
         wf_labels   = {}
-        gate_labels = {}
         _rules_src = rules_snap if rules_snap is not None else self._snapshot_rules()
-        _gate_src  = gate_rules_snap if gate_rules_snap is not None else self._snapshot_gate_rules()
 
         for idx, rule in enumerate(_rules_src):
             if rule.active == 0:
@@ -1318,27 +1216,7 @@ class BotEngineMixin:
 
             wf_labels[idx] = (text, color)
 
-        for idx, rule in enumerate(_gate_src):
-            if rule.active == 0:
-                continue
-            use_tf = rule.tf
-            df     = self._fetch_cached(cache, asset, use_tf, limit=WARMUP_CANDLES)
-            if df.empty:
-                continue
-            ind_name = rule.ind
-            df, col  = self._add_indicators_rs(df, ind_name, rule.params, getattr(rule, "source", "Close"), asset, use_tf, cache)
-            cache[(asset, use_tf)] = df
-
-            cur    = df[col].iloc[-2]
-            _val_str = rule.val
-            target = float(_val_str) if _val_str.strip() else 0.0
-            op     = rule.op
-            condition_met = _eval_op(cur, op, target)
-            text  = "PASS 🟩" if condition_met else "FAIL 🟥"
-            color = "#28a745" if condition_met else "#dc3545"
-            gate_labels[idx] = (text, color)
-
-        return wf_labels, gate_labels
+        return wf_labels
 
     # ─────────────────────────────────────────────────────────────────────────
     def run_waterfall_threaded(self):
@@ -1404,7 +1282,6 @@ class BotEngineMixin:
             filter_tf2_val = 0.0
 
         rules_snap          = self._snapshot_rules()
-        gate_rules_snap     = self._snapshot_gate_rules()
         mtf_behavior_snap   = self._snapshot_mtf_behavior_rules()
         fetch_candles       = max(limit + WARMUP_CANDLES, MIN_FETCH_CANDLES)
 
@@ -1426,9 +1303,6 @@ class BotEngineMixin:
             for _tf in tfs_to_check:
                 fetch_requests.add((_a, _tf, fetch_candles))
             for _r in rules_snap:
-                if _r.active == 1:
-                    fetch_requests.add((_a, _r.tf, fetch_candles))
-            for _r in gate_rules_snap:
                 if _r.active == 1:
                     fetch_requests.add((_a, _r.tf, fetch_candles))
 
@@ -1455,7 +1329,6 @@ class BotEngineMixin:
             "filter_tf2_op":    filter_tf2_op,
             "filter_tf2_val":   filter_tf2_val,
             "rules_snap":          rules_snap,
-            "gate_rules_snap":     gate_rules_snap,
             "mtf_behavior_snap":   mtf_behavior_snap,
             "fetch_candles":       fetch_candles,
             "fetch_requests":   fetch_requests,
@@ -1525,7 +1398,6 @@ class BotEngineMixin:
         fetch_requests  = snap["fetch_requests"]
         chart_asset     = snap["chart_asset"]
         rules_snap      = snap["rules_snap"]
-        gate_rules_snap = snap["gate_rules_snap"]
         # Phase D3: Kalman config
         use_kalman      = snap.get("use_kalman", False)
         kalman_Q        = snap.get("kalman_Q",   1e-4)
@@ -1582,7 +1454,6 @@ class BotEngineMixin:
             _filter_tf2_op  = _pa["filter_tf2_op"]  if _pa else filter_tf2_op
             _filter_tf2_val = _pa["filter_tf2_val"] if _pa else filter_tf2_val
             _rules_snap     = _pa["rules_snap"]     if _pa else rules_snap
-            _gate_rules_snap = _pa["gate_rules_snap"] if _pa else gate_rules_snap
 
             for tf in tfs_to_check:
                 state_key = (asset, tf)
@@ -1636,13 +1507,10 @@ class BotEngineMixin:
                 # Use TF1 filter when tf == tf1, else TF2 filter
                 _curr_filter_op  = _filter_tf1_op  if tf == tf1 else _filter_tf2_op
                 _curr_filter_val = _filter_tf1_val if tf == tf1 else _filter_tf2_val
-                gate_pass_bull, gate_pass_bear = self._check_gate_rules(
-                    asset, tf, data_cache, gate_rules_snap=_gate_rules_snap)
                 bhv_pass_bull, bhv_pass_bear   = self._check_mtf_behavior_rules(
                     asset, tf, data_cache, _scored_cache,
                     mtf_snap=snap.get("mtf_behavior_snap"),
-                    rules_snap=_rules_snap,
-                    gate_rules_snap=_gate_rules_snap)
+                    rules_snap=_rules_snap)
 
                 _verdict = self._decide_verdict(
                     entry_mode=_entry_mode, trigger=entry_trigger,
@@ -1651,7 +1519,6 @@ class BotEngineMixin:
                     directional_rules=directional_rules,
                     strength_confirmed=strength_confirmed,
                     final_bull=final_bull, final_bear=final_bear,
-                    gate_pass_bull=gate_pass_bull, gate_pass_bear=gate_pass_bear,
                     bhv_pass_bull=bhv_pass_bull, bhv_pass_bear=bhv_pass_bear,
                     overlay_result=_ov_result)
                 wants_bull  = (_verdict == "BULL")
@@ -1680,14 +1547,14 @@ class BotEngineMixin:
 
                 if wants_bull and bull_can_fire:
                     p_meta = self._predict_meta(
-                        asset, tf, "BULL", _rules_mtf, _gate_rules_snap,
+                        asset, tf, "BULL", _rules_mtf,
                         data_cache, limit)
                     a_states[state_key] = TradeState.IN_BULL.value
                     bull_can_fire = False
                     display = f"🚀 {entry_label} BULL"
                 elif wants_bear and bear_can_fire:
                     p_meta = self._predict_meta(
-                        asset, tf, "BEAR", _rules_mtf, _gate_rules_snap,
+                        asset, tf, "BEAR", _rules_mtf,
                         data_cache, limit)
                     a_states[state_key] = TradeState.IN_BEAR.value
                     bear_can_fire = False
@@ -1712,8 +1579,6 @@ class BotEngineMixin:
                     "mtf":       mtf_score,
                     "stf":       stf_score,
                     "adx":       strength_confirmed,
-                    "gate_bull": gate_pass_bull,
-                    "gate_bear": gate_pass_bear,
                     "p_meta":    p_meta,   # B1: win-probability from MLPipeline (None = model absent)
                 }
 
@@ -1747,14 +1612,13 @@ class BotEngineMixin:
                 )
 
         # ── Per-rule signal labels (all rules, own TF, no context filtering) ──
-        raw_wf, raw_gate  = self._collect_rule_labels(chart_asset, data_cache, rules_snap, gate_rules_snap)
-        label_updates      = [(idx, t, c) for idx, (t, c) in raw_wf.items()]
-        gate_label_updates = [(idx, t, c) for idx, (t, c) in raw_gate.items()]
+        raw_wf        = self._collect_rule_labels(chart_asset, data_cache, rules_snap)
+        label_updates = [(idx, t, c) for idx, (t, c) in raw_wf.items()]
 
         _chart_rules_tf1, _ = _scope_filter(rules_snap, "TF1")
         _chart_rules_tf2, _ = _scope_filter(rules_snap, "TF2")
-        chart_df1 = self._build_mtf_sentiment_df(chart_asset, tf1, limit, data_cache, _chart_rules_tf1, gate_rules_snap)
-        chart_df2 = self._build_mtf_sentiment_df(chart_asset, tf2, limit, data_cache, _chart_rules_tf2, gate_rules_snap)
+        chart_df1 = self._build_mtf_sentiment_df(chart_asset, tf1, limit, data_cache, _chart_rules_tf1)
+        chart_df2 = self._build_mtf_sentiment_df(chart_asset, tf2, limit, data_cache, _chart_rules_tf2)
 
         # Compute ATR(14) for the independently selected ATR timeframe
         atr_tf     = snap.get("atr_tf", "15")
@@ -1784,7 +1648,6 @@ class BotEngineMixin:
             engine_state=new_engine_state,
             status_text="\n".join(final_status_parts),
             label_updates=label_updates,
-            gate_label_updates=gate_label_updates,
             primary_data=primary_data,
             all_signals=all_signals,
             chart_df1=chart_df1,
@@ -1804,7 +1667,7 @@ class BotEngineMixin:
         ))
 
     # ─────────────────────────────────────────────────────────────────────────
-    def _build_mtf_sentiment_df(self, asset, tf, limit, data_cache, rules_snap=None, gate_rules_snap=None, tf_weights=None):
+    def _build_mtf_sentiment_df(self, asset, tf, limit, data_cache, rules_snap=None, tf_weights=None):
         from constants import TF_MINUTES
         fetch_limit = limit + WARMUP_CANDLES
         df = self._fetch_cached(data_cache, asset, tf, limit=fetch_limit)
@@ -2136,92 +1999,6 @@ class BotEngineMixin:
                 df["MTF_Score"] = np.where(mtf_total > 0,
                                            (mtf_bull_sum - mtf_opp_sum) / mtf_total * 100, 0.0)
         df["ADX_State"] = adx_strong.astype(int)
-
-        # ── Gate_Pass: vectorised evaluation, split by direction ─────────────
-        bull_gate_arrays = []  # (g_met_array, logic_op)
-        bear_gate_arrays = []  # (g_met_array, logic_op)
-
-        _gate_src = gate_rules_snap if gate_rules_snap is not None else self._snapshot_gate_rules()
-        for _r in _gate_src:
-            if _r.active != 1:
-                continue
-            if _r.gate_tf != tf:
-                continue
-            dir_val  = _r.direction
-            logic_op = _r.logic
-            ind_name = _r.ind
-            rule_tf  = _r.tf
-            params   = _r.params
-            target   = float(_r.val)
-            op       = _r.op
-
-            if rule_tf == tf:
-                df, col_g = self._add_indicators_rs(df, ind_name, params, getattr(_r, "source", "Close"), asset, tf, data_cache)
-                gate_arr  = df[col_g].values.astype(float)
-                # Gate rules always use the closed candle — fix the last bar.
-                if n >= 2:
-                    gate_arr = gate_arr.copy()
-                    gate_arr[-1] = gate_arr[-2]
-            else:
-                if rule_tf not in mtf_sorted_cache:
-                    raw = self._fetch_cached(
-                        data_cache, asset, rule_tf,
-                        limit=max(fetch_limit, WARMUP_CANDLES))
-                    mtf_sorted_cache[rule_tf] = (
-                        raw.copy().sort_values("Time").reset_index(drop=True)
-                        if not raw.empty else pd.DataFrame())
-                df_g = mtf_sorted_cache[rule_tf]
-                if df_g.empty:
-                    empty = np.zeros(n, dtype=bool)
-                    if dir_val in ("BULL", "BOTH"):
-                        bull_gate_arrays.append((empty, logic_op))
-                    if dir_val in ("BEAR", "BOTH"):
-                        bear_gate_arrays.append((empty, logic_op))
-                    continue
-                df_g, orig_col = self._add_indicators_rs(df_g.copy(), ind_name, params, getattr(_r, "source", "Close"), asset, rule_tf, data_cache)
-                col_g_m = f"{orig_col}_{rule_tf}_gate"
-                if col_g_m not in df.columns:
-                    df_g_merge = df_g.rename(columns={orig_col: col_g_m}).copy()
-                    rule_tf_min = TF_MINUTES.get(rule_tf, 60)
-                    df_g_merge["Time"] = (df_g_merge["Time"] +
-                                          pd.to_timedelta(rule_tf_min, unit="m"))
-                    df_sub = df_g_merge[["Time", col_g_m]].dropna()
-                    df = pd.merge_asof(df.sort_values("Time"), df_sub,
-                                       on="Time", direction="backward")
-                    df[col_g_m] = df[col_g_m].ffill()
-                gate_arr = df[col_g_m].values.astype(float)
-
-            if op == ">":
-                g_met = gate_arr > target
-            elif op == "<":
-                g_met = gate_arr < target
-            else:
-                g_met = np.round(gate_arr, 2) == round(target, 2)
-
-            if dir_val in ("BULL", "BOTH"):
-                bull_gate_arrays.append((g_met, logic_op))
-            if dir_val in ("BEAR", "BOTH"):
-                bear_gate_arrays.append((g_met, logic_op))
-
-        def _collapse(arrays):
-            result = np.ones(n, dtype=bool)
-            i = 0
-            while i < len(arrays):
-                gm, lop = arrays[i]
-                if lop == "OR" and i + 1 < len(arrays):
-                    ngm, _ = arrays[i + 1]
-                    gm = gm | ngm
-                    i += 2
-                else:
-                    i += 1
-                result &= gm
-            return result
-
-        gate_bull_arr = _collapse(bull_gate_arrays)
-        gate_bear_arr = _collapse(bear_gate_arrays)
-        df["Gate_Pass_Bull"] = gate_bull_arr.astype(int)
-        df["Gate_Pass_Bear"] = gate_bear_arr.astype(int)
-        df["Gate_Pass"]      = (gate_bull_arr & gate_bear_arr).astype(int)
 
         return df.tail(limit).reset_index(drop=True)
 
@@ -3084,9 +2861,6 @@ class BotEngineMixin:
             for r in cfg["rules_snap"]:
                 if r.active == 1:
                     fetch_requests.add((sym, r.tf, fetch_candles))
-            for r in cfg["gate_rules_snap"]:
-                if r.active == 1:
-                    fetch_requests.add((sym, r.gate_tf, fetch_candles))
 
         valid_entries = [e for e in entries
                          if (e["symbol"], e["tf"]) in per_entry_cfgs]
@@ -3153,7 +2927,6 @@ class BotEngineMixin:
             cfg = per_entry_cfgs[key]
 
             rules_snap      = cfg["rules_snap"]
-            gate_rules_snap = cfg["gate_rules_snap"]
             tf1             = cfg["tf1"]
             tf2             = cfg["tf2"]
             _scope_tag      = "TF1" if tf == tf1 else "TF2"
@@ -3182,9 +2955,6 @@ class BotEngineMixin:
                 sym, enforce_tf=tf, context_tf=tf,
                 cache=data_cache, respect_live=False, rules_snap=_rules_stf)
 
-            gate_pass_bull, gate_pass_bear = self._check_gate_rules(
-                sym, tf, data_cache, gate_rules_snap=gate_rules_snap)
-
             if mtf_score <= 0 and state != TradeState.IN_BULL.value:
                 bull_can_fire = True
             if mtf_score >= 0 and state != TradeState.IN_BEAR.value:
@@ -3206,8 +2976,7 @@ class BotEngineMixin:
                 mtf_score=mtf_score, stf_score=stf_score,
                 directional_rules=directional_rules,
                 strength_confirmed=strength_confirmed,
-                final_bull=final_bull, final_bear=final_bear,
-                gate_pass_bull=gate_pass_bull, gate_pass_bear=gate_pass_bear)
+                final_bull=final_bull, final_bear=final_bear)
             wants_bull  = (_verdict == "BULL")
             wants_bear  = (_verdict == "BEAR")
             entry_label = "CROSS ENTRY" if entry_mode == "MTF Sentiment Crossover" else "ENTRY"
@@ -3266,8 +3035,6 @@ class BotEngineMixin:
                 "mtf":        mtf_score,
                 "stf":        stf_score,
                 "adx":        strength_confirmed,
-                "gate_bull":  gate_pass_bull,
-                "gate_bear":  gate_pass_bear,
                 "price":      price_val,
                 "day_change": day_change,
             }
@@ -3289,8 +3056,6 @@ class BotEngineMixin:
             mtf        = sig["mtf"]
             stf        = sig["stf"]
             adx        = sig["adx"]
-            gate_bull  = sig["gate_bull"]
-            gate_bear  = sig["gate_bear"]
             price      = sig.get("price")
             day_change = sig.get("day_change")
 
@@ -3304,15 +3069,6 @@ class BotEngineMixin:
                 adx_text, adx_color = "✅ Pass", COLOR_ADX
             else:
                 adx_text, adx_color = "❌ Fail", "#6c757d"
-
-            if gate_bull and gate_bear:
-                gate_text, gate_color = "🟩 Pass", "#28a745"
-            elif not gate_bull and not gate_bear:
-                gate_text, gate_color = "🟥 Fail", "#dc3545"
-            elif not gate_bull:
-                gate_text, gate_color = "🟥 Bull", "#dc3545"
-            else:
-                gate_text, gate_color = "🟥 Bear", "#dc3545"
 
             if price is not None:
                 price_text = f"{price:,.2f}" if price >= 1 else f"{price:.6f}"
@@ -3330,7 +3086,6 @@ class BotEngineMixin:
             row["mtf"]  .configure(text=f"{mtf:+.1f}%", text_color=mtf_color)
             row["stf"]  .configure(text=f"{stf:+.1f}%", text_color=stf_color)
             row["adx"]  .configure(text=adx_text,        text_color=adx_color)
-            row["gate"] .configure(text=gate_text,        text_color=gate_color)
             row["price"].configure(text=price_text,       text_color="#aaaaaa")
             row["chg"]  .configure(text=chg_text,         text_color=chg_color)
 

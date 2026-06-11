@@ -24,16 +24,11 @@ class ChartingMixin:
         ax_mtf.clear()
         ax_stf.clear()
 
-        _ones = np.ones(len(df), dtype=int)
-        gate_bull_col = df["Gate_Pass_Bull"].values if "Gate_Pass_Bull" in df.columns else (
-            df["Gate_Pass"].values if "Gate_Pass" in df.columns else _ones)
-        gate_bear_col = df["Gate_Pass_Bear"].values if "Gate_Pass_Bear" in df.columns else (
-            df["Gate_Pass"].values if "Gate_Pass" in df.columns else _ones)
         colors = [
-            "#28a745" if (s > 0 and a == 1 and gb == 1) else
-            "#dc3545" if (s < 0 and a == 1 and gr == 1) else
+            "#28a745" if (s > 0 and a == 1) else
+            "#dc3545" if (s < 0 and a == 1) else
             "#6c757d"
-            for s, a, gb, gr in zip(df["MTF_Score"], df["ADX_State"], gate_bull_col, gate_bear_col)
+            for s, a in zip(df["MTF_Score"], df["ADX_State"])
         ]
 
         ax_mtf.step(df["Time"], df["MTF_Score"],
@@ -184,22 +179,6 @@ class ChartingMixin:
                 "locked": rule["locked"].get(),
                 "live":   live_widget.get() if live_widget is not None else 0,
                 "scope":  rule["scope"].get() if "scope" in rule else "BOTH",
-                "gate":   0,
-                "gate_tf": "5",
-            })
-        for rule in self.gate_rules_list:
-            rules_snapshot.append({
-                "active":    rule["active"].get(),
-                "tf":        rule["tf"].get(),
-                "ind":       rule["ind"].get(),
-                "params":    rule["params"].get(),
-                "op":        rule["op"].get(),
-                "val":       rule["val"].get(),
-                "logic":     rule["logic"].get(),
-                "locked":    0,
-                "gate":      1,
-                "gate_tf":   rule["gate_tf"].get(),
-                "direction": rule["direction"].get() if "direction" in rule else "BOTH",
             })
 
         self.update_status(
@@ -241,15 +220,10 @@ class ChartingMixin:
         try:
             fetch_limit = limit + WARMUP_CANDLES
 
-            # Collect MTF timeframes needed (scoring rules + gate rules targeting this TF)
+            # Collect MTF timeframes needed (scoring rules)
             mtf_tfs_needed = set()
             for rule in rules_snapshot:
                 if rule["active"] == 0:
-                    continue
-                if rule.get("gate") == 1:
-                    # Gate rule — include its TF only if it targets this backtest TF
-                    if rule.get("gate_tf") == tf and rule["tf"] != tf:
-                        mtf_tfs_needed.add(rule["tf"])
                     continue
                 if rule["locked"] == 1 and rule["tf"] != tf:
                     continue
@@ -374,21 +348,18 @@ class ChartingMixin:
 
             osc_list = list(osc_map.values())
             n_osc    = len(osc_list)
-            gate_row = 2 + n_osc
-            n_rows   = gate_row
+            n_rows   = 1 + n_osc
 
             if n_osc == 0:
-                _heights = [0.62, 0.38]
+                _heights = [1.0]
             else:
-                _ph = 0.38
-                _gh = max(0.08, 0.12 - 0.01 * max(0, n_osc - 2))
-                _oh = (1.0 - _ph - _gh) / n_osc
-                _heights = [_ph] + [_oh] * n_osc + [_gh]
+                _ph = 0.45
+                _oh = (1.0 - _ph) / n_osc
+                _heights = [_ph] + [_oh] * n_osc
 
             _sub_titles = (
                 [f"Backtest & Signals: {asset} (TF: {tf}) | {entry_mode}"]
                 + [_g["label"] for _g in osc_list]
-                + ["Gate — [GATE]"]
             )
 
             fig = make_subplots(
@@ -483,30 +454,6 @@ class ChartingMixin:
                     fig.add_hline(y=_yv, line_dash=_ld, line_color=_lc,
                                   opacity=0.4, row=_osc_row, col=1)
 
-            # ── Gate row ──────────────────────────────────────────────────────────────────────────────────────────────────────────
-            fig.add_trace(go.Scattergl(
-                x=df["Time"], y=df["Gate_Pass_Bull"] * 100, mode="lines",
-                name="Gate Bull", line=dict(width=0),
-                fill="tozeroy", fillcolor="rgba(40,167,69,0.2)",
-                hoverinfo="skip"), row=gate_row, col=1)
-            fig.add_trace(go.Scattergl(
-                x=df["Time"], y=df["Gate_Pass_Bear"] * -100, mode="lines",
-                name="Gate Bear", line=dict(width=0),
-                fill="tozeroy", fillcolor="rgba(220,53,69,0.2)",
-                hoverinfo="skip"), row=gate_row, col=1)
-            fig.add_hline(y=0, line_dash="dot", line_color="orange",
-                          opacity=0.4, row=gate_row, col=1)
-
-            has_gate_rules = any(
-                r.get("gate") == 1 and r.get("gate_tf") == tf
-                for r in rules_snapshot if r["active"] == 1
-            )
-            if not has_gate_rules:
-                fig.add_annotation(
-                    text="No Gate rules defined for this TF",
-                    xref="paper", yref="paper", x=0.5, y=0.02,
-                    showarrow=False, font=dict(color="#888888", size=11))
-
             # ── Layout & y-axis ranges ────────────────────────────────────────────────────────────────────────
             _0_100_INDS = frozenset({
                 "RSI", "RSI_SMA", "ADX", "DI_plus", "DI_minus",
@@ -536,8 +483,6 @@ class ChartingMixin:
                 elif _ind in _PM100_INDS:  fig.update_yaxes(range=[-105, 105], row=_osc_row, col=1)
                 elif _ind in _PM200_INDS:  fig.update_yaxes(range=[-250, 250], row=_osc_row, col=1)
                 elif _ind in _STOCH_INDS:  fig.update_yaxes(range=[-2.2, 2.2], row=_osc_row, col=1)
-
-            fig.update_yaxes(title_text="Gate", range=[-110, 110], row=gate_row, col=1)
 
             # Price chart (row=1): semi-transparent black grid creates distinct box cells
             fig.update_xaxes(
@@ -613,7 +558,7 @@ class ChartingMixin:
         _last_adx_logic   = None
 
         for rule in rules_snapshot:
-            if rule["active"] == 0 or rule.get("gate") == 1:
+            if rule["active"] == 0:
                 continue
             ind_name = rule["ind"]
             is_adx   = ind_name.startswith("ADX")
@@ -851,71 +796,6 @@ class ChartingMixin:
                 df["MTF_Score"] = np.where(mtf_total > 0,
                                            (mtf_bull_sum - mtf_opp_sum) / mtf_total * 100, 0.0)
         df["ADX_State"] = adx_strong.astype(int)
-
-        # Gate rules
-        bull_gate_arrs, bear_gate_arrs = [], []
-        for rule in rules_snapshot:
-            if rule["active"] == 0 or rule.get("gate") != 1:
-                continue
-            if rule.get("gate_tf") != tf:
-                continue
-            dir_val  = rule.get("direction", "BOTH")
-            logic_op = rule.get("logic", "AND")
-            ind_name = rule["ind"]
-            rule_tf  = rule["tf"]
-            _v2      = rule["val"]
-            target   = float(_v2) if str(_v2).strip() else 0.0
-            op       = rule["op"]
-
-            if rule_tf == tf:
-                df, col_g = self._add_indicators_rs(df, ind_name, rule["params"], "Close", asset, tf, None)
-                gate_arr  = df[col_g].values.astype(float)
-                if n >= 2:
-                    gate_arr = gate_arr.copy()
-                    gate_arr[-1] = gate_arr[-2]
-            else:
-                df_g = batch_data.get((asset, rule_tf), pd.DataFrame())
-                if df_g.empty:
-                    empty = np.zeros(n, dtype=bool)
-                    if dir_val in ("BULL", "BOTH"): bull_gate_arrs.append((empty, logic_op))
-                    if dir_val in ("BEAR", "BOTH"): bear_gate_arrs.append((empty, logic_op))
-                    continue
-                df_g = df_g.sort_values("Time").reset_index(drop=True)
-                df_g, col_g = self._add_indicators_rs(df_g, ind_name, rule["params"], "Close", asset, rule_tf, None)
-                col_g_m = f"{col_g}_{rule_tf}_gate"
-                if col_g_m not in df.columns:
-                    df_g = df_g.rename(columns={col_g: col_g_m})
-                    rule_tf_min = TF_MINUTES.get(rule_tf, 60)
-                    df_g["Time"] = df_g["Time"] + pd.to_timedelta(rule_tf_min, unit="m")
-                    df_sub = df_g[["Time", col_g_m]].dropna()
-                    df = pd.merge_asof(df.sort_values("Time"), df_sub,
-                                       on="Time", direction="backward")
-                    df[col_g_m] = df[col_g_m].ffill()
-                gate_arr = df[col_g_m].values.astype(float)
-
-            if op == ">":   g_met = gate_arr > target
-            elif op == "<": g_met = gate_arr < target
-            else:           g_met = np.round(gate_arr, 2) == round(target, 2)
-            if dir_val in ("BULL", "BOTH"): bull_gate_arrs.append((g_met, logic_op))
-            if dir_val in ("BEAR", "BOTH"): bear_gate_arrs.append((g_met, logic_op))
-
-        def _collapse(arrays):
-            result = np.ones(n, dtype=bool)
-            i = 0
-            while i < len(arrays):
-                gm, lop = arrays[i]
-                if lop == "OR" and i + 1 < len(arrays):
-                    ngm, _ = arrays[i + 1]; gm = gm | ngm; i += 2
-                else:
-                    i += 1
-                result &= gm
-            return result
-
-        gate_bull_arr = _collapse(bull_gate_arrs)
-        gate_bear_arr = _collapse(bear_gate_arrs)
-        df["Gate_Pass_Bull"] = gate_bull_arr.astype(int)
-        df["Gate_Pass_Bear"] = gate_bear_arr.astype(int)
-        df["Gate_Pass"]      = (gate_bull_arr & gate_bear_arr).astype(int)
 
         stf_scores = df["STF_Score"].values
 
