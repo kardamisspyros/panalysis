@@ -24,7 +24,7 @@ def _list_strategies() -> list:
         if not any(f.stem.startswith(p) for p in _SYS_PREFIXES)
     )
 
-_IND_VALUES = ["RSI", "RSI_Bounce", "SMA_Direction", "EMA_Direction", "EMA", "SMA2_Align", "SMA3_Align", "EMA2_Align", "EMA_SMA_Align", "RSR_Direction", "MACD", "MACD_Hist", "CCI",
+_IND_VALUES = ["RSI", "RSI_Bounce", "SMA_Direction", "EMA_Direction", "EMA", "SMA2_Align", "SMA3_Align", "EMA2_Align", "EMA_SMA_Align", "RSR_Rolling", "Trinity_RRS", "MACD", "MACD_Hist", "CCI",
                "PSAR_Trend", "ADX", "ADX_Surge", "ADX_Drop",
                "DI_plus", "DI_minus", "DI_Diff", "DI_Diff_MA",
                "Aroon_Up", "Aroon_Down", "Aroon_Diff",
@@ -42,7 +42,8 @@ _IND_DEFAULT_PARAMS: dict[str, str] = {
     "SMA3_Align":   "20,50,200",
     "EMA2_Align":   "20,50",
     "EMA_SMA_Align":"20,50",
-    "RSR_Direction":"63",
+    "RSR_Rolling":  "20",
+    "Trinity_RRS":  "14,1.0",
     "MACD":         "12,26,9",
     "MACD_Hist":    "12,26,9",
     "CCI":          "20",
@@ -1217,6 +1218,7 @@ class UIBuilderMixin:
         self.tabview._segmented_button.master.grid_rowconfigure(0, minsize=0, pad=0)
 
         self._nav_to("📝 Strategy Builder")
+        self.after(400, self._refresh_benchmark_bar)
 
     def _redraw_live_charts(self):
         """Schedule a non-blocking redraw of the Live Dashboard matplotlib canvases.
@@ -1357,6 +1359,23 @@ class UIBuilderMixin:
         # Waterfall sub-tab
         ctk.CTkLabel(self.tab_waterfall, text="Waterfall Builder",
                      font=("Arial", 15, "bold"), text_color=_T1).pack(pady=(8, 2))
+
+        # ── RSR_Rolling benchmark info bar ────────────────────────────────────
+        _bench_bar = ctk.CTkFrame(self.tab_waterfall, fg_color=_BG2, corner_radius=4)
+        _bench_bar.pack(fill="x", padx=6, pady=(0, 4))
+        ctk.CTkLabel(_bench_bar, text="ETF Benchmark:",
+                     font=("Arial", 10), text_color=_T3
+                     ).pack(side="left", padx=(8, 4), pady=5)
+        self._bench_label = ctk.CTkLabel(
+            _bench_bar, text="—", font=("Arial", 10, "bold"), text_color=_T2)
+        self._bench_label.pack(side="left", pady=5)
+        ctk.CTkButton(_bench_bar, text="Change", width=64, height=24,
+                      **_btn(), font=("Arial", 10),
+                      command=self._open_benchmark_change_dialog
+                      ).pack(side="right", padx=(4, 8), pady=5)
+
+        self.asset_entry.bind("<Return>",   lambda _e: self._refresh_benchmark_bar())
+        self.asset_entry.bind("<FocusOut>", lambda _e: self._refresh_benchmark_bar())
 
         wf_hdr = ctk.CTkFrame(self.tab_waterfall, fg_color=_BG3, corner_radius=4)
         wf_hdr.pack(fill="x", padx=6, pady=(2, 0))
@@ -1519,7 +1538,6 @@ class UIBuilderMixin:
 
         # ── Card: GARCH Vol-Targeting ──────────────────────────────────────────
         _vtc = ctk.CTkFrame(self.controls_side, fg_color=_BG2, corner_radius=8)
-        _vtc.pack(fill="x", padx=6, pady=4)
         _card_hdr(_vtc, "GARCH Vol-Targeting (Sizing)")
 
         self.vol_targeting_var = ctk.IntVar(value=0)
@@ -1550,7 +1568,6 @@ class UIBuilderMixin:
 
         # ── Card: Meta-Labeling (B4) ───────────────────────────────────────────
         _mlc = ctk.CTkFrame(self.controls_side, fg_color=_BG2, corner_radius=8)
-        _mlc.pack(fill="x", padx=6, pady=4)
         _card_hdr(_mlc, "Meta-Labeling (Win Prob Sizing)")
 
         self.meta_gate_var = ctk.IntVar(value=0)
@@ -1587,7 +1604,6 @@ class UIBuilderMixin:
 
         # ── Card: HMM Regime Gate (C3) ─────────────────────────────────────────
         _hmmc = ctk.CTkFrame(self.controls_side, fg_color=_BG2, corner_radius=8)
-        _hmmc.pack(fill="x", padx=6, pady=4)
         _card_hdr(_hmmc, "HMM Regime Gate (C3)")
 
         self.hmm_gate_var = ctk.IntVar(value=0)
@@ -2164,6 +2180,72 @@ class UIBuilderMixin:
         self.lt_tree.configure(yscrollcommand=_lt_sb.set)
         _lt_sb.pack(side="right", fill="y")
         self.lt_tree.pack(fill="both", expand=True, padx=2, pady=2)
+
+    # ── Benchmark info bar helpers ────────────────────────────────────────────
+    def _refresh_benchmark_bar(self) -> None:
+        """Update the ETF benchmark label for the first asset in asset_entry."""
+        assets = self.get_asset_list()
+        if not assets:
+            self._bench_label.configure(text="—", text_color=_T3)
+            return
+        symbol = assets[0]
+        self._bench_label.configure(text="resolving…", text_color=_T3)
+
+        def _resolve():
+            import relative_strength as _rsr
+            info = _rsr.resolve_benchmark(symbol)
+            if info.source == "override":
+                display = f"{info.etf}  (manual override)"
+                color   = "#1565c0"
+            elif info.source == "sector":
+                display = f"{info.etf}  ({info.detail} — auto)"
+                color   = _T2
+            else:
+                display = f"{info.etf}  (fallback)"
+                color   = _T3
+            text = f"{symbol}: {display}"
+            self.after(0, lambda t=text, c=color:
+                       self._bench_label.configure(text=t, text_color=c))
+
+        import threading
+        threading.Thread(target=_resolve, daemon=True).start()
+
+    def _open_benchmark_change_dialog(self) -> None:
+        """Modal dialog to set a permanent ETF override for the first asset."""
+        import relative_strength as _rsr
+        assets = self.get_asset_list()
+        if not assets:
+            return
+        symbol  = assets[0]
+        current = _rsr.resolve_benchmark(symbol).etf
+
+        modal = ctk.CTkToplevel(self)
+        modal.title(f"ETF Benchmark — {symbol}")
+        modal.geometry("320x140")
+        modal.resizable(False, False)
+        modal.grab_set()
+
+        ctk.CTkLabel(modal, text=f"ETF benchmark for {symbol}:",
+                     font=("Arial", 11), text_color=_T1).pack(pady=(18, 4))
+
+        entry = ctk.CTkEntry(modal, width=180, font=("Arial", 12), **_en())
+        entry.insert(0, current)
+        entry.select_range(0, "end")
+        entry.focus()
+        entry.pack(pady=(0, 14))
+
+        def _confirm():
+            val = entry.get().strip().upper()
+            if val:
+                _rsr.set_override(symbol, val)
+                self._refresh_benchmark_bar()
+            modal.destroy()
+
+        entry.bind("<Return>", lambda _e: _confirm())
+        ctk.CTkButton(modal, text="Save", width=100,
+                      fg_color=_GRN, hover_color=_GRN2, text_color=_T1,
+                      font=("Arial", 11, "bold"),
+                      command=_confirm).pack()
 
     # ── Waterfall rule row ────────────────────────────────────────────────────
     def add_rule_ui(self, saved_data=None):
@@ -4982,7 +5064,6 @@ class UIBuilderMixin:
             ax2 = self.ax_pnf2
             self._pnf_style_ax2(ax2)
             try:
-                from indicators import IndicatorFactory
                 df2      = df.copy()
                 df2, col = self._add_indicators_rs(df2, ind_name, params, "Close", symbol, interval, None)
                 ind_vals = df2[col].values.astype(float)

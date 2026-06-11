@@ -265,10 +265,17 @@ class ChartingMixin:
                 # are fully converged at the first visible candle.
                 # Using the base-TF buffer (e.g. 250 TF:1 minutes) only gives ~4
                 # TF:60 warmup candles — far too few for MACD(26) which needs ~78.
-                rtf_buf_start = start_dt - timedelta(minutes=rtf_minutes * WARMUP_CANDLES)
+                # Trading-calendar safety factor: the contiguous-time conversion
+                # (limit * tf_minutes / rtf_minutes) is exact for 24/7 crypto but
+                # under-counts for stocks — 1000 daily stock bars span ~200
+                # calendar weeks (5 trading days/week), not 143. Without it the
+                # higher-TF series ends months before the chart does and
+                # merge_asof+ffill paints a fake flat line at the right edge.
+                _cal = 1.5
+                rtf_buf_start = start_dt - timedelta(minutes=rtf_minutes * WARMUP_CANDLES * _cal)
                 rtf_buf_str   = rtf_buf_start.strftime("%Y-%m-%d %H:%M")
-                rtf_needed    = (WARMUP_CANDLES
-                                 + int(np.ceil(limit * tf_minutes / rtf_minutes))
+                rtf_needed    = (int(np.ceil(WARMUP_CANDLES * _cal))
+                                 + int(np.ceil(limit * tf_minutes / rtf_minutes * _cal))
                                  + 10)
                 all_requests.append((asset, rtf, rtf_needed, rtf_buf_str))
 

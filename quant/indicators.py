@@ -430,30 +430,70 @@ class IndicatorFactory:
                 df[col_name] = np.where(ema_line > sma_line,  1,
                                np.where(ema_line < sma_line, -1, 0)).astype(float)
 
-        # ── RSR_Direction — Relative Strength vs benchmark, smoothed (+1/-1/0) ─
-        # RS = Close / Bench_Close; signal = sign(RS - SMA(RS, N)).
+        # ── RSR_Rolling — Rolling Relative Strength vs benchmark ETF ────────
+        # RSR(t,n) = (Close_t / Close_{t-n}) / (BenchClose_t / BenchClose_{t-n})
+        # > 1.0 → outperformed benchmark over the window; < 1.0 → underperformed.
         # Bench_Close must be injected upstream (see quant/relative_strength.py).
-        # If it is absent (unmapped symbol / fetch failed) → neutral 0 + warning.
-        elif indicator_name == "RSR_Direction":
-            params   = _parse_params(param_str, [63])
-            n_sma    = int(params[0])
-            col_name = f"RSR_Direction_{n_sma}"
+        elif indicator_name == "RSR_Rolling":
+            params   = _parse_params(param_str, [20])
+            n        = int(params[0])
+            col_name = f"RSR_Rolling_{n}"
 
             if col_name not in df.columns:
                 if "Bench_Close" not in df.columns:
                     logger.warning(
-                        "RSR_Direction: no Bench_Close column — benchmark "
-                        "unavailable; returning neutral 0.")
-                    df[col_name] = 0.0
+                        "RSR_Rolling: no Bench_Close column — benchmark "
+                        "unavailable; column will be NaN.")
+                    df[col_name] = np.nan
                 else:
                     bench = df["Bench_Close"].replace(0, np.nan)
-                    rs       = df["Close"] / bench
-                    rs_sma   = rs.rolling(window=n_sma).mean()
+                    stock_ret = df["Close"] / df["Close"].shift(n)
+                    bench_ret = bench / bench.shift(n)
+                    df[col_name] = (stock_ret / bench_ret).astype(float)
 
-                    df[col_name] = np.where(rs > rs_sma,  1,
-                                   np.where(rs < rs_sma, -1, 0)).astype(float)
-                    # Warm-up / missing-benchmark bars (NaN) → neutral 0.
-                    df[col_name] = np.where(rs_sma.isna(), 0, df[col_name]).astype(float)
+        # ── Trinity_RRS — ATR-normalised relative momentum vs benchmark ─────────
+        # Formula: (myMom - benchMom) / avg(myATR, benchATR) * mult
+        # where myMom = close - close[len]  (absolute price change, not %)
+        # Output smoothed with 3-bar EMA, clamped to [-20, 20].
+        # Bench_Close must be injected upstream (see quant/relative_strength.py).
+        elif indicator_name == "Trinity_RRS":
+            params_p  = _parse_params(param_str, [14, 1.0])
+            length    = int(params_p[0])
+            mult      = float(params_p[1])
+            col_name  = f"Trinity_RRS_{length}_{mult}"
+
+            if col_name not in df.columns:
+                if "Bench_Close" not in df.columns:
+                    logger.warning(
+                        "Trinity_RRS: no Bench_Close column — benchmark "
+                        "unavailable; column will be NaN.")
+                    df[col_name] = np.nan
+                else:
+                    bench = df["Bench_Close"].replace(0, np.nan)
+                    # True-range ATR for the asset (matches TradingView ta.atr:
+                    # true range + RMA smoothing). The benchmark only has Close
+                    # injected, so |ΔClose| stays as its ATR proxy.
+                    if "High" in df.columns and "Low" in df.columns:
+                        prev_c = df["Close"].shift(1)
+                        tr = pd.concat([
+                            df["High"] - df["Low"],
+                            (df["High"] - prev_c).abs(),
+                            (df["Low"]  - prev_c).abs(),
+                        ], axis=1).max(axis=1)
+                    else:
+                        tr = df["Close"].diff().abs()
+                    my_atr    = tr.ewm(alpha=1.0 / length, adjust=False).mean()
+                    bench_atr = bench.diff().abs().ewm(alpha=1.0 / length, adjust=False).mean()
+                    atr_avg   = ((my_atr + bench_atr) / 2 * mult).replace(0, np.nan).ffill()
+                    # guard against zero ATR (flat markets)
+                    atr_avg   = atr_avg.where(atr_avg > 0, other=np.nan)
+
+                    my_mom    = df["Close"] - df["Close"].shift(length)
+                    bench_mom = bench - bench.shift(length)
+
+                    rrs    = (my_mom - bench_mom) / atr_avg
+                    rrs_ma = rrs.ewm(span=3, adjust=False).mean().clip(-20, 20)
+                    df[col_name] = rrs_ma.astype(float)
 
         # ── PSAR_Trend — Parabolic SAR direction (+1 bull / -1 bear) ─────────
         elif indicator_name == "PSAR_Trend":

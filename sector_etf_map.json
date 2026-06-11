@@ -1,0 +1,14 @@
+{
+  "Technology":             "VGT",
+  "Financials":             "XLF",
+  "Health Care":            "XLV",
+  "Energy":                 "XLE",
+  "Consumer Discretionary": "XLY",
+  "Consumer Staples":       "XLP",
+  "Industrials":            "XLI",
+  "Materials":              "XLB",
+  "Real Estate":            "XLRE",
+  "Utilities":              "XLU",
+  "Communication Services": "XLC",
+  "_fallback":              "SPY"
+}

@@ -66,8 +66,8 @@
 - `build_paper_engine()` Bybit wiring
 
 **Τι αντικαθίσταται:**
-- Προσωρινά: placeholder για Freedom24 broker client
-- Ο broker client θα εγχυθεί όταν είναι έτοιμο το Freedom24 API
+- Προσωρινά: placeholder για μελλοντικό broker client (κανένας broker δεν έχει επιλεγεί)
+- Ο broker client θα εγχυθεί όταν/αν επιλεγεί broker
 - Το wiring (OrderManager, RiskManager, SignalConsumer, ExecutionEngine) **κρατείται** — είναι broker-agnostic
 
 > ⚠️ Αυτό το αρχείο απαιτεί security review (Hard Rule 5) μετά την αλλαγή.
@@ -129,14 +129,14 @@
 ### `order_manager.py`
 **Αλλαγή:**
 - Bybit `orderStatus` mapping (lines ~70-78: Created, New, PartiallyFilled, Filled, Cancelled, Rejected, Deactivated)
-- → Αντικατάσταση με generic / Freedom24 equivalents όταν είναι γνωστά τα Freedom24 status strings
+- → Αντικατάσταση με generic equivalents (broker TBD)
 
 ---
 
 ### `test_execution.py`
 **Αλλαγή:**
 - `from bybit_client import BybitClient, BybitConfig, OrderResult` → generic equivalents
-- Test doubles: `"bybit-oid-1"` → `"order-001"` (ή Freedom24 format)
+- Test doubles: `"bybit-oid-1"` → `"order-001"`
 
 ---
 
@@ -196,9 +196,9 @@
 
 - Strategy JSON templates για equity/index/commodity symbols
 
-> **Freedom24 client:** Θα υλοποιηθεί μαζί με τον user όταν είναι διαθέσιμο το API.
-> Προς το παρόν: **yfinance** είναι ο αποκλειστικός data source (ήδη υποστηρίζει stocks, ETFs, indices, commodities).
-> Το live trading μέσω broker αναβάλλεται μέχρι τότε.
+> **Broker client:** Το σχέδιο Freedom24 ΑΚΥΡΩΘΗΚΕ (2026-06-11, απόφαση owner).
+> **yfinance** είναι ο αποκλειστικός data source (stocks, ETFs, indices, commodities).
+> Το live trading μέσω broker αναβάλλεται επ' αόριστον — δεν υπάρχει ενεργό broker plan.
 
 ---
 
@@ -218,7 +218,7 @@
 Βήμα 11 — CLAUDE.md (identity update)
 ```
 
-> **Σημείωση:** Freedom24 client γίνεται ξεχωριστά, μαζί με τον user, όταν είναι έτοιμο το API.
+> **Σημείωση:** Δεν υπάρχει ενεργό broker-client plan (Freedom24 ακυρώθηκε 2026-06-11).
 
 ---
 
@@ -226,5 +226,4 @@
 
 - **Πριν ξεκινήσει το Βήμα 1:** `git commit` όλα τα τρέχοντα changes ώστε να υπάρχει rollback point.
 - **live_bridge.py** απαιτεί **security review** μετά την αλλαγή (CLAUDE.md Hard Rule 5).
-- **Freedom24 API credentials / documentation** απαιτούνται για το Βήμα 12.
 - Τα αρχεία Ομάδας 4 δεν χρειάζονται καμία αλλαγή και μπορούν να χρησιμοποιηθούν αυτούσια με equities.

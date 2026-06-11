@@ -663,12 +663,12 @@ class BotEngineMixin:
         return cache[key]
 
     def _add_indicators_rs(self, df, ind_name, params, source, symbol, interval, cache=None):
-        """add_indicators wrapper that injects a benchmark ``Bench_Close`` column
-        for RSR_Direction (it needs a second symbol the pure IndicatorFactory
-        cannot fetch). All other indicators pass straight through unchanged.
+        """add_indicators wrapper that injects Bench_Close for RSR_Rolling.
+
+        All other indicators pass straight through unchanged.
         ``cache`` is reused to avoid refetching the same benchmark per rule/asset.
         """
-        if ind_name == "RSR_Direction":
+        if ind_name in ("RSR_Rolling", "Trinity_RRS"):
             df = _rsr.attach_benchmark(
                 df, symbol, interval, self.bridge.get_prices, cache)
         return IndicatorFactory.add_indicators(df, ind_name, params, source)
@@ -1533,6 +1533,10 @@ class BotEngineMixin:
         # Per-(asset,tf) Kalman overlay instances — persist across waterfall runs
         if not hasattr(self, "_quant_overlays"):
             self._quant_overlays: dict = {}
+        # Per-(asset,tf) last-stepped closed-bar marker — so the filter advances
+        # exactly once per NEW closed bar (not once per 10 s waterfall tick).
+        if not hasattr(self, "_quant_overlay_bar"):
+            self._quant_overlay_bar: dict = {}
         _ov_cfg_key = (use_kalman, kalman_Q, kalman_R)
 
         # ── Fetch (with progress feedback) ───────────────────────────────────

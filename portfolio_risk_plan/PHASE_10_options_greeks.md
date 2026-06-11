@@ -111,7 +111,7 @@ class OptionsGreeksCalculator:
 ### 10.2 — Option position detection
 - `PortfolioState` (Phase 1) αποκτά `option_positions: list[OptionPosition]`
 - Ο χρήστης εισάγει options manually μέσω UI (Phase 7 input panel)
-- Εναλλακτικά: αυτόματη ανάγνωση από broker API αν διαθέσιμο (Freedom24)
+- Εναλλακτικά: αυτόματη ανάγνωση από broker API αν διαθέσιμο
 
 ### 10.3 — Integration με risk_manager.py
 - Αν `portfolio_greeks.has_options == True`:

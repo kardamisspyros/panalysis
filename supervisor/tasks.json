@@ -2,56 +2,48 @@
   "tasks": [
     {
       "id": 8,
-      "name": "Quant Models — Phase D: Kalman S-score Smoothing",
+      "name": "Quant Models — Phase D: Kalman S-score Smoothing (D3 + D5)",
       "phases": [
-        "Read CLAUDE.md and quant_models_plan/PHASE_D_kalman.md. Implement Phase D1: create kalman_filter.py — scalar local-level Kalman filter class (predict/update loop), params from config/JSON, type-annotated, __main__ self-test including EMA-equivalence sanity check (at steady state, Kalman gain ≈ EMA alpha). No bare except. Implement Phase D2: calibrate Q and R offline (R = var of high-freq S diffs, Q = var of low-freq level changes) and write to kalman_state.json or QuantConfig.",
-        "Implement Phase D3: wire Kalman smoothing into engine.py (get_sentiment_score / _decide_verdict + live waterfall) behind cfg.use_kalman. The crossover hysteresis (bull_can_fire, reset on S≤0) must run on Ŝ_t consistently — not raw S_t. Implement Phase D5: add UI in ui_builder.py — Ŝ_t vs S_t overlay on the S-score chart, use_kalman toggle, Q and R input fields. Run full pytest (215+ passed). Update quant_models_plan/PHASE_D_kalman.md. Update memory/pending_tasks.md. NOTE: Phase D4 (GARCH coupling R_t←g(σ_t)) is OPTIONAL — skip unless ablation clearly proves gain."
+        "Read CLAUDE.md and quant_models_plan/PHASE_D_kalman.md. NOTE: Phase D1 (quant/kalman_filter.py LocalLevelFilter) and D2 (calibrate() + kalman_state.json) are ALREADY DONE and verified — do NOT recreate them, just import and use them. Implement Phase D3: wire Kalman smoothing into engine.py (get_sentiment_score / _decide_verdict + the live waterfall) behind cfg.use_kalman. The crossover hysteresis (bull_can_fire, reset on S<=0) MUST run on the smoothed S-hat_t consistently — not raw S_t. Keep R CONSTANT in v1 (do NOT feed sigma from GARCH — Phase D4 is OPTIONAL and should be SKIPPED unless an ablation clearly proves gain).",
+        "Implement Phase D5: add UI in ui_builder.py — S-hat_t vs S_t overlay on the S-score chart, a use_kalman toggle, and Q and R input fields. Persist use_kalman/Q/R in the strategy JSON meta (save + load). Run full pytest (expect 215+ passed, 0 failed). Update quant_models_plan/PHASE_D_kalman.md checkboxes. Update memory/pending_tasks.md marking D3/D5 done."
       ],
-      "constraints": "Read CLAUDE.md first. Keep R CONSTANT in v1 — do NOT feed σ from GARCH yet (Phase D4 optional). Flag use_kalman defaults OFF → byte-identical to current. EMA-equivalence sanity test must pass. No security-reviewer needed (engine.py is not a live-money trigger file). pytest baseline green. Never touch test_execution.py."
+      "constraints": "Read CLAUDE.md first. D1/D2 already done — reuse quant/kalman_filter.py. Keep R CONSTANT (Phase D4 skipped). Flag use_kalman defaults OFF -> byte-identical to current behaviour. No security-reviewer needed (engine.py and ui_builder.py are not live-money trigger files). pytest baseline green. Never touch tests/test_execution.py."
     },
     {
       "id": 9,
-      "name": "Quant Models — Phase E: Integration, Ablation & Confidence UI",
+      "name": "Quant Models — Phase E: Integration, Ablation & Confidence UI (E3 + E4)",
       "phases": [
-        "Read CLAUDE.md and quant_models_plan/PHASE_E_integration.md. Implement Phase E1: create quant_config.py — a single typed dataclass/config holding every flag and param (use_vol_targeting, target_vol, use_meta, p0, p_skip, use_hmm_gate, tau, use_kalman, Q, R, size_floor). Single source of truth loaded by engine + risk_manager + UI. Implement Phase E2: add ablation harness in strategy_backtest.py — run the 4-config matrix {none, A, A+B, A+B+C, A+B+C+D} on out-of-sample data and output a comparison table (Sharpe, MAR, profit factor, max-DD, trade count).",
-        "Implement Phase E3: finalize the sizing order-of-operations in risk_manager.py (size = base · m_vol · f(p_meta) · regime_factor, then max(size, base·floor)). Ensure HMM leverage-halving is NOT applied separately — it is now subsumed in regime_factor. After editing risk_manager.py invoke security-reviewer (Hard Rule 5) and resolve all FAIL items. Implement Phase E4: add confidence UI — C = p_meta · P_trend column, per-model status badges (live/stale/disabled). Run full pytest (215+ passed). Fill in Phase E decision log table. Update quant_models_plan/ all checkboxes. Update memory/pending_tasks.md with final quant models status."
+        "Read CLAUDE.md and quant_models_plan/PHASE_E_integration.md. NOTE: Phase E1 (quant/quant_config.py QuantBotConfig) and E2 (run_ablation harness in strategy_backtest.py) are ALREADY DONE — do NOT recreate them, reuse them. Implement Phase E3: finalize the sizing order-of-operations in risk_manager.py (size = base * m_vol * f(p_meta) * regime_factor, then max(size, base*floor)). Ensure the HMM leverage effect is NOT applied separately — it is subsumed in regime_factor. After editing risk_manager.py invoke the security-reviewer (Hard Rule 5) and resolve ALL FAIL items in the same run.",
+        "Implement Phase E4: add the confidence UI — a C = p_meta * P_trend column and per-model status badges (live / stale / disabled). Run full pytest (expect 215+ passed, 0 failed). Fill in the Phase E decision-log table. Update quant_models_plan/ checkboxes. Update memory/pending_tasks.md with the final quant-models status."
       ],
-      "constraints": "Read CLAUDE.md first. E3 REQUIRES security-reviewer after risk_manager.py edit. All flags default OFF → behaviour byte-identical to today. One QuantConfig drives engine + risk + UI (no param drift). pytest baseline green. Never touch test_execution.py."
-    },
-    {
-      "id": 10,
-      "name": "Quant Models — Phase 0.2: Vectorized Detector Consolidation",
-      "phases": [
-        "Read CLAUDE.md and quant_models_plan/PHASE_0_harmonization.md. Implement Phase 0.2: consolidate the 2 vectorized signal-detection sites (charts.py lines 916-934 and strategy_backtest.py _detect_signals) into a single shared detector function in quant_overlay.py. Both sites must call the same vectorized core — no divergence between backtest and visual chart. Behaviour must be byte-identical to current output. Run full pytest (215+ passed). Update quant_models_plan/PHASE_0_harmonization.md checkboxes. Update memory/pending_tasks.md."
-      ],
-      "constraints": "Read CLAUDE.md first. Behaviour byte-identical — same signals produced before and after. No security-reviewer needed. pytest baseline green. Never touch test_execution.py."
+      "constraints": "Read CLAUDE.md first. E1/E2 already done — reuse quant/quant_config.py and the existing run_ablation. E3 REQUIRES security-reviewer after the risk_manager.py edit and all FAIL items must be resolved. All flags default OFF -> behaviour byte-identical to today. One QuantConfig drives engine + risk + UI (no param drift). pytest baseline green. Never touch tests/test_execution.py."
     },
     {
       "id": 11,
       "name": "UX Performance — Tier 2.3: Account-Refresh Parallelize",
       "phases": [
-        "Read CLAUDE.md and memory/pending_tasks.md (UX-Performance section, Tier 2.3). Implement the account-refresh parallelize + dedup balance change in live_trading_app.py _worker: parallelize the account-refresh calls and deduplicate balance reads to avoid redundant API calls. After editing live_trading_app.py invoke security-reviewer (Hard Rule 5) and resolve all FAIL items.",
-        "Run full pytest (215+ passed). Verify the change is behaviour-preserving (same outputs, improved parallelism). Update memory/pending_tasks.md marking Tier 2.3 as done."
+        "Read CLAUDE.md and memory/pending_tasks.md (UX-Performance section, Tier 2.3). Implement the account-refresh parallelize + dedup balance change in live_trading_app.py _worker: parallelize the account-refresh calls and deduplicate balance reads to avoid redundant API calls. After editing live_trading_app.py invoke the security-reviewer (Hard Rule 5) and resolve ALL FAIL items in the same run.",
+        "Run full pytest (expect 215+ passed, 0 failed). Verify the change is behaviour-preserving (same outputs, improved parallelism). Update memory/pending_tasks.md marking Tier 2.3 as done."
       ],
-      "constraints": "Read CLAUDE.md first. REQUIRES security-reviewer after editing live_trading_app.py (live-money path). Behaviour-preserving only — same data, improved concurrency. pytest baseline green. Never touch test_execution.py."
+      "constraints": "Read CLAUDE.md first. REQUIRES security-reviewer after editing live_trading_app.py (live-money path) and all FAIL items must be resolved. Behaviour-preserving only — same data, improved concurrency. pytest baseline green. Never touch tests/test_execution.py."
     },
     {
       "id": 12,
       "name": "UX Performance — Tier 2.4: Lazy Tab Construction",
       "phases": [
         "Read CLAUDE.md and memory/pending_tasks.md (UX-Performance section, Tier 2.4). Refactor ui_builder.py so that all 7 tabs are built lazily on first access instead of eagerly in build_ui. Each tab's build logic moves into a _build_tab_<name>() method called the first time the tab is switched to. No behaviour change to the user.",
-        "Run full pytest (215+ passed). Verify each tab still renders correctly on first access. Update memory/pending_tasks.md marking Tier 2.4 as done."
+        "Run full pytest (expect 215+ passed, 0 failed). Verify each tab still renders correctly on first access. Update memory/pending_tasks.md marking Tier 2.4 as done."
       ],
-      "constraints": "Read CLAUDE.md first. No security-reviewer needed (no live-money files). Large refactor of ui_builder.py — preserve all existing functionality. pytest baseline green. Never touch test_execution.py."
+      "constraints": "Read CLAUDE.md first. No security-reviewer needed (no live-money files). Large refactor of ui_builder.py — preserve all existing functionality. pytest baseline green. Never touch tests/test_execution.py."
     },
     {
       "id": 13,
       "name": "Tier 3 Technical Debt Cleanup",
       "phases": [
         "Read CLAUDE.md and memory/pending_tasks.md (Tier 3 section). Fix all three items: (a) remove redundant messagebox imports in ui_builder.py; (b) fix mousewheel binding — ensure scroll is properly bound/unbound when switching tabs; (c) fix P&F visual-toggle full re-run — the toggle should trigger an incremental redraw rather than a full engine re-run when only visibility changes.",
-        "Run full pytest (215+ passed). Update memory/pending_tasks.md marking all Tier 3 items as done."
+        "Run full pytest (expect 215+ passed, 0 failed). Update memory/pending_tasks.md marking all Tier 3 items as done."
       ],
-      "constraints": "Read CLAUDE.md first. No security-reviewer needed. Small, targeted fixes only. pytest baseline green. Never touch test_execution.py."
+      "constraints": "Read CLAUDE.md first. No security-reviewer needed. Small, targeted fixes only. pytest baseline green. Never touch tests/test_execution.py."
     }
   ]
 }

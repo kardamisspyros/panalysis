@@ -39,16 +39,6 @@
       "symbol": "MSFT",
       "tf": "D",
       "strategy": "Stocks 1"
-    },
-    {
-      "symbol": "FIG",
-      "tf": "D",
-      "strategy": "Stocks"
-    },
-    {
-      "symbol": "SMCI",
-      "tf": "D",
-      "strategy": "Stocks"
     }
   ]
 }

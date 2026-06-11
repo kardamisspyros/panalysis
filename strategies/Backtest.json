@@ -11,7 +11,7 @@
     "entry_mode": "MTF Sentiment Crossover",
     "chart_tf1": "D",
     "chart_tf2": "W",
-    "assets": "googl",
+    "assets": "",
     "quant": {
       "use_kalman": false,
       "kalman_Q": 0.0001,
@@ -92,7 +92,7 @@
       "sync": 0,
       "locked": 0,
       "live": 1,
-      "scope": "BOTH",
+      "scope": "MTF",
       "source": "OHLC4",
       "gate": 0,
       "gate_tf": "5"
@@ -107,8 +107,24 @@
       "logic": "AND",
       "sync": 0,
       "locked": 0,
-      "live": 0,
+      "live": 1,
       "scope": "BOTH",
+      "source": "Close",
+      "gate": 0,
+      "gate_tf": "5"
+    },
+    {
+      "active": 1,
+      "tf": "W",
+      "ind": "Trinity_RRS",
+      "params": "14,1.0",
+      "op": ">",
+      "val": "0",
+      "logic": "AND",
+      "sync": 0,
+      "locked": 0,
+      "live": 1,
+      "scope": "MTF",
       "source": "Close",
       "gate": 0,
       "gate_tf": "5"
