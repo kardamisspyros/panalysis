@@ -19,7 +19,6 @@ from constants import (
 )
 from engine_events import (
     RuleSnapshot,
-    MtfBehaviorRuleSnapshot,
     EngineState,
     WaterfallProgressEvent,
     WaterfallErrorEvent,
@@ -276,25 +275,6 @@ class BotEngineMixin:
                 ))
             except Exception as e:
                 logger.debug("_snapshot_rules: skipped rule — %s", e)
-        return snap
-
-    def _snapshot_mtf_behavior_rules(self) -> list[MtfBehaviorRuleSnapshot]:
-        """Snapshot self.mtf_behavior_rules_list to immutable dataclass objects.
-        Must be called on the main thread before spawning a worker."""
-        snap: list[MtfBehaviorRuleSnapshot] = []
-        for r in getattr(self, "mtf_behavior_rules_list", []):
-            try:
-                snap.append(MtfBehaviorRuleSnapshot(
-                    active      = r["active"].get(),
-                    tf          = r["tf"].get(),
-                    direction   = r["direction"].get(),
-                    logic       = r["logic"].get(),
-                    threshold   = str(r["threshold"].get()),
-                    min_crosses = str(r["min_crosses"].get()),
-                    lookback    = str(r["lookback"].get()),
-                ))
-            except Exception as e:
-                logger.debug("_snapshot_mtf_behavior_rules: skipped rule — %s", e)
         return snap
 
     def _get_active_tf_weights(self, *args, **kwargs) -> None:
@@ -805,7 +785,6 @@ class BotEngineMixin:
     def _decide_verdict(*, entry_mode, trigger, filter_op, filter_val,
                         mtf_score, stf_score, directional_rules,
                         strength_confirmed, final_bull, final_bear,
-                        bhv_pass_bull: bool = True, bhv_pass_bear: bool = True,
                         quant_overlay: Optional[QuantOverlay] = None,
                         overlay_result: Optional[OverlayResult] = None):
         """Map a fully-scored bar to "BULL" / "BEAR" / "NEUTRAL".
@@ -813,8 +792,6 @@ class BotEngineMixin:
         Single shared entry decision used by the live waterfall, the scanner,
         and historical search (_verdict_at). NEUTRAL is the catch-all when
         neither a bull nor a bear entry condition is fully satisfied.
-        bhv_pass_bull/bear default to True so callers that don't evaluate
-        MTF-behaviour rules (historical, scanner) are unaffected.
 
         quant_overlay — optional QuantOverlay (Phase 0.3+). When provided the
         score is smoothed (Kalman) and the threshold is adapted (GARCH) before
@@ -851,18 +828,14 @@ class BotEngineMixin:
 
         if entry_mode == "MTF Sentiment Crossover":
             wants_bull = (effective_score >= effective_trigger and adx_ok
-                          and filter_pass_bull and bhv_pass_bull
-                          and hmm_gate_pass)
+                          and filter_pass_bull and hmm_gate_pass)
             wants_bear = (effective_score <= -effective_trigger and adx_ok
-                          and filter_pass_bear and bhv_pass_bear
-                          and hmm_gate_pass)
+                          and filter_pass_bear and hmm_gate_pass)
         else:
             wants_bull = (directional_rules > 0 and final_bull and adx_ok
-                          and filter_pass_bull and bhv_pass_bull
-                          and hmm_gate_pass)
+                          and filter_pass_bull and hmm_gate_pass)
             wants_bear = (directional_rules > 0 and final_bear and adx_ok
-                          and filter_pass_bear and bhv_pass_bear
-                          and hmm_gate_pass)
+                          and filter_pass_bear and hmm_gate_pass)
 
         return "BULL" if wants_bull else "BEAR" if wants_bear else "NEUTRAL"
 
@@ -1104,69 +1077,6 @@ class BotEngineMixin:
         }
 
     # ─────────────────────────────────────────────────────────────────────────
-    # MTF Behavior Rules — count threshold crossings in a lookback window.
-    # Returns (pass_bull, pass_bear).  Empty list → (True, True).
-    # ─────────────────────────────────────────────────────────────────────────
-    def _check_mtf_behavior_rules(self, asset, tf, data_cache, scored_cache,
-                                   mtf_snap=None, rules_snap=None):
-        bull_results = []
-        bear_results = []
-        _mtf_src = mtf_snap if mtf_snap is not None else self._snapshot_mtf_behavior_rules()
-
-        for rule in _mtf_src:
-            if rule.active == 0:
-                continue
-            if rule.tf != tf:
-                continue
-
-            direction = rule.direction   # "BULL" or "BEAR"
-            logic_op  = rule.logic
-            try:
-                threshold   = float(rule.threshold)
-            except Exception:
-                threshold = 40.0
-            try:
-                min_crosses = int(rule.min_crosses)
-            except Exception:
-                min_crosses = 2
-            try:
-                lookback = int(rule.lookback)
-            except Exception:
-                lookback = 50
-
-            skey = (asset, tf)
-            if skey not in scored_cache:
-                scored_cache[skey] = self._build_mtf_sentiment_df(
-                    asset, tf, lookback + 50, data_cache, rules_snap)
-            sdf = scored_cache[skey]
-
-            if sdf.empty or len(sdf) < 2:
-                if direction == "BULL":
-                    bull_results.append((False, logic_op))
-                else:
-                    bear_results.append((False, logic_op))
-                continue
-
-            # Use last `lookback` closed candles (exclude forming candle)
-            raw_mtf = sdf["MTF_Score"].values
-            window  = raw_mtf[-(lookback + 1):-1]
-
-            if direction == "BULL":
-                # Upward cross: MTF goes from < +threshold to >= +threshold
-                crosses = sum(
-                    1 for i in range(1, len(window))
-                    if window[i] >= threshold and window[i - 1] < threshold)
-                bull_results.append((crosses >= min_crosses, logic_op))
-            else:
-                # Downward cross: MTF goes from > -threshold to <= -threshold
-                crosses = sum(
-                    1 for i in range(1, len(window))
-                    if window[i] <= -threshold and window[i - 1] > -threshold)
-                bear_results.append((crosses >= min_crosses, logic_op))
-
-        return _or_chain(bull_results), _or_chain(bear_results)
-
-    # ─────────────────────────────────────────────────────────────────────────
     # Collect per-rule signal labels for the Strategy Builder "Signal" column.
     # Returns waterfall_labels — {idx: (text, color)}.
     # ─────────────────────────────────────────────────────────────────────────
@@ -1282,7 +1192,6 @@ class BotEngineMixin:
             filter_tf2_val = 0.0
 
         rules_snap          = self._snapshot_rules()
-        mtf_behavior_snap   = self._snapshot_mtf_behavior_rules()
         fetch_candles       = max(limit + WARMUP_CANDLES, MIN_FETCH_CANDLES)
 
         # Snapshot Kalman settings from UI widgets (D3)
@@ -1329,7 +1238,6 @@ class BotEngineMixin:
             "filter_tf2_op":    filter_tf2_op,
             "filter_tf2_val":   filter_tf2_val,
             "rules_snap":          rules_snap,
-            "mtf_behavior_snap":   mtf_behavior_snap,
             "fetch_candles":       fetch_candles,
             "fetch_requests":   fetch_requests,
             "chart_asset":      chart_asset,
@@ -1416,7 +1324,6 @@ class BotEngineMixin:
         initial_state  = snap["_initial_state"]
         b_fire         = dict(initial_state.bull_can_fire)
         r_fire         = dict(initial_state.bear_can_fire)
-        _scored_cache: dict = {}   # (asset, tf) → scored df, for MTF behavior rules
 
         bus.publish(WaterfallProgressEvent(
             message=f"⏳ Fetching {len(fetch_requests)} data streams for "
@@ -1507,10 +1414,6 @@ class BotEngineMixin:
                 # Use TF1 filter when tf == tf1, else TF2 filter
                 _curr_filter_op  = _filter_tf1_op  if tf == tf1 else _filter_tf2_op
                 _curr_filter_val = _filter_tf1_val if tf == tf1 else _filter_tf2_val
-                bhv_pass_bull, bhv_pass_bear   = self._check_mtf_behavior_rules(
-                    asset, tf, data_cache, _scored_cache,
-                    mtf_snap=snap.get("mtf_behavior_snap"),
-                    rules_snap=_rules_snap)
 
                 _verdict = self._decide_verdict(
                     entry_mode=_entry_mode, trigger=entry_trigger,
@@ -1519,7 +1422,6 @@ class BotEngineMixin:
                     directional_rules=directional_rules,
                     strength_confirmed=strength_confirmed,
                     final_bull=final_bull, final_bear=final_bear,
-                    bhv_pass_bull=bhv_pass_bull, bhv_pass_bear=bhv_pass_bear,
                     overlay_result=_ov_result)
                 wants_bull  = (_verdict == "BULL")
                 wants_bear  = (_verdict == "BEAR")

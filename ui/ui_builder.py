@@ -1353,7 +1353,6 @@ class UIBuilderMixin:
         self.builder_tabview.pack(fill="both", expand=True)
 
         self.tab_waterfall = self.builder_tabview.add("🌊 Waterfall")
-        self.tab_mtf_bhv   = self.builder_tabview.add("📈 MTF Behavior")
 
         # Waterfall sub-tab
         ctk.CTkLabel(self.tab_waterfall, text="Waterfall Builder",
@@ -1392,30 +1391,6 @@ class UIBuilderMixin:
             self.tab_waterfall, fg_color=_BG2)
         self.rules_container.pack(pady=3, fill="both", expand=True, padx=6)
         self._fix_scroll_region(self.rules_container)
-
-        # MTF Behavior sub-tab
-        ctk.CTkLabel(self.tab_mtf_bhv, text="MTF Behavior Rules",
-                     font=("Arial", 15, "bold"), text_color=_T1).pack(pady=(8, 0))
-        ctk.CTkLabel(self.tab_mtf_bhv,
-                     text="Signal only if MTF crossed threshold ≥ N times in last M candles.",
-                     font=("Arial", 10), text_color=_T3).pack(pady=(0, 4))
-
-        bhv_hdr = ctk.CTkFrame(self.tab_mtf_bhv, fg_color=_BG3, corner_radius=4)
-        bhv_hdr.pack(fill="x", padx=6, pady=(2, 0))
-        for ht, hw in [("Active", 42), ("TF", 60), ("Direction", 90),
-                       ("Threshold%", 88), ("Min ×", 60), ("Lookback", 75), ("Signal", 76)]:
-            ctk.CTkLabel(bhv_hdr, text=ht, width=hw,
-                         font=("Arial", 10, "bold"),
-                         text_color=_T2).pack(side="left", padx=3, pady=4)
-
-        ctk.CTkButton(self.tab_mtf_bhv, text="+ Add Rule",
-                      **_btn(), width=130,
-                      command=self.add_mtf_behavior_rule_ui).pack(pady=5)
-
-        self.mtf_bhv_container = ctk.CTkScrollableFrame(
-            self.tab_mtf_bhv, fg_color=_BG2)
-        self.mtf_bhv_container.pack(pady=3, fill="both", expand=True, padx=6)
-        self._fix_scroll_region(self.mtf_bhv_container)
 
         # Right: scrollable controls panel
         self.controls_side = ctk.CTkScrollableFrame(
@@ -2356,88 +2331,6 @@ class UIBuilderMixin:
                 self.rules_list.remove(rule)
                 break
 
-    # ── MTF Behavior rule row ─────────────────────────────────────────────────
-    def add_mtf_behavior_rule_ui(self, saved_data=None):
-        row = ctk.CTkFrame(self.mtf_bhv_container, fg_color=_BG3, corner_radius=4)
-        row.pack(fill="x", padx=4, pady=2)
-
-        logic_var = ctk.StringVar(value="AND")
-
-        ctk.CTkButton(row, text="✕", width=26, height=26,
-                      fg_color=_RED2, hover_color=_RED, text_color=_T1,
-                      command=lambda r=row: self.remove_mtf_behavior_rule(r)
-                      ).pack(side="right", padx=(3, 5))
-
-        signal_label = ctk.CTkLabel(row, text="—", width=76,
-                                    font=("Arial", 11, "bold"), text_color=_T3)
-        signal_label.pack(side="right", padx=3)
-
-        ctk.CTkButton(
-            row, text="⚙", width=26, height=26,
-            fg_color=_BG2, hover_color="#d5d5d5", text_color=_T2,
-            command=lambda lv=logic_var: self._open_mtf_advanced_modal(lv)
-        ).pack(side="right", padx=3)
-
-        active_cb = ctk.CTkCheckBox(row, text="", width=32,
-                                     checkbox_width=16, checkbox_height=16,
-                                     fg_color=_GRN, hover_color=_GRN2,
-                                     checkmark_color=_T1)
-        active_cb.select()
-        active_cb.pack(side="left", padx=(5, 3))
-
-        tf = ctk.CTkOptionMenu(row, values=_TF_VALUES, width=58, **_om())
-        tf.pack(side="left", padx=3)
-
-        direction = ctk.CTkOptionMenu(row, values=["BULL", "BEAR"], width=90, **_om())
-        direction.pack(side="left", padx=3)
-
-        threshold = ctk.CTkEntry(row, placeholder_text="e.g. 40", width=88, **_en())
-        threshold.pack(side="left", padx=3)
-
-        min_crosses = ctk.CTkEntry(row, placeholder_text="N", width=60, **_en())
-        min_crosses.pack(side="left", padx=3)
-
-        lookback = ctk.CTkEntry(row, placeholder_text="M", width=75, **_en())
-        lookback.pack(side="left", padx=3)
-
-        if saved_data:
-            if saved_data.get("active", 1) == 1:
-                active_cb.select()
-            else:
-                active_cb.deselect()
-            tf.set(saved_data.get("tf",        "1"))
-            direction.set(saved_data.get("direction", "BULL"))
-            threshold.delete(0, "end")
-            threshold.insert(0, saved_data.get("threshold",   "40"))
-            min_crosses.delete(0, "end")
-            min_crosses.insert(0, saved_data.get("min_crosses", "2"))
-            lookback.delete(0, "end")
-            lookback.insert(0, saved_data.get("lookback",     "50"))
-            logic_var.set(saved_data.get("logic", "AND"))
-        else:
-            threshold.insert(0, "40")
-            min_crosses.insert(0, "2")
-            lookback.insert(0, "50")
-
-        self.mtf_behavior_rules_list.append({
-            "active":      active_cb,
-            "tf":          tf,
-            "direction":   direction,
-            "threshold":   threshold,
-            "min_crosses": min_crosses,
-            "lookback":    lookback,
-            "logic":       logic_var,
-            "signal_label": signal_label,
-            "frame":       row,
-        })
-
-    def remove_mtf_behavior_rule(self, frame):
-        for rule in self.mtf_behavior_rules_list:
-            if rule["frame"] == frame:
-                rule["frame"].destroy()
-                self.mtf_behavior_rules_list.remove(rule)
-                break
-
     # ── Advanced modals ────────────────────────────────────────────────────────
     def _open_rule_advanced_modal(self, logic_var, sync_var, locked_var, live_var, scope_var):
         modal = ctk.CTkToplevel(self)
@@ -2478,32 +2371,6 @@ class UIBuilderMixin:
                                variable=scope_var, width=200).pack(side="left")
 
         ctk.CTkFrame(card, height=6, fg_color="transparent").pack()
-
-        ctk.CTkButton(modal, text="Close", width=120, **_btn(),
-                      command=modal.destroy).pack(pady=(0, 14))
-
-    def _open_mtf_advanced_modal(self, logic_var):
-        modal = ctk.CTkToplevel(self)
-        modal.title("MTF Behavior Rule — Advanced")
-        modal.geometry("280x160")
-        modal.resizable(False, False)
-        modal.configure(fg_color=_BG1)
-        modal.grab_set()
-        modal.lift()
-
-        ctk.CTkLabel(modal, text="Advanced Parameters",
-                     font=("Arial", 13, "bold"),
-                     text_color=_T1).pack(anchor="w", pady=(14, 8), padx=16)
-
-        card = ctk.CTkFrame(modal, fg_color=_BG2, corner_radius=8)
-        card.pack(fill="x", padx=16, pady=(0, 10))
-
-        _r = ctk.CTkFrame(card, fg_color="transparent")
-        _r.pack(fill="x", padx=12, pady=(10, 10))
-        ctk.CTkLabel(_r, text="Logic:", font=("Arial", 11),
-                     text_color=_T2, width=80).pack(side="left")
-        ctk.CTkOptionMenu(_r, values=["AND", "OR"], variable=logic_var,
-                          width=100, **_om()).pack(side="left")
 
         ctk.CTkButton(modal, text="Close", width=120, **_btn(),
                       command=modal.destroy).pack(pady=(0, 14))
@@ -2650,23 +2517,9 @@ class UIBuilderMixin:
             "use_vol_targeting": bool(self.vol_targeting_var.get()),
             "target_vol_pct":    float(self.vol_target_vol_entry.get() or "1.0"),
         }
-        bhv_data = [
-            {
-                "rule_type":   "mtf_behavior",
-                "active":      r["active"].get(),
-                "tf":          r["tf"].get(),
-                "direction":   r["direction"].get(),
-                "threshold":   r["threshold"].get(),
-                "min_crosses": r["min_crosses"].get(),
-                "lookback":    r["lookback"].get(),
-                "logic":       r["logic"].get(),
-            }
-            for r in self.mtf_behavior_rules_list
-        ]
         strategy_data = {
             "meta": meta,
             "rules": waterfall_data,
-            "mtf_behavior": bhv_data,
         }
         path.write_text(json.dumps(strategy_data, indent=2), encoding="utf-8")
         logger.info("Strategy saved: %s", path)
@@ -2691,10 +2544,6 @@ class UIBuilderMixin:
         for rule in self.rules_list:
             rule["frame"].destroy()
         self.rules_list = []
-
-        for rule in self.mtf_behavior_rules_list:
-            rule["frame"].destroy()
-        self.mtf_behavior_rules_list = []
 
         raw = json.loads(path.read_text(encoding="utf-8"))
 
@@ -2776,18 +2625,10 @@ class UIBuilderMixin:
             self.add_rule_ui(item)
             wf_count += 1
 
-        bhv_count = 0
-        if isinstance(raw, dict):
-            for item in raw.get("mtf_behavior", []):
-                self.add_mtf_behavior_rule_ui(item)
-                bhv_count += 1
-
-        logger.info("Strategy loaded: %s (%d wf + %d mtf_behavior)",
-                    name, wf_count, bhv_count)
+        logger.info("Strategy loaded: %s (%d wf rules)", name, wf_count)
         self._last_loaded_strategy = name
         self.update_status(
-            f"✅ Loaded: {name}  "
-            f"({wf_count} waterfall + {bhv_count} MTF behavior rules)")
+            f"✅ Loaded: {name}  ({wf_count} waterfall rules)")
 
     # ── Signal History ─────────────────────────────────────────────────────────
     def refresh_history(self):

@@ -2,7 +2,7 @@
 engine_events.py — Immutable dataclasses for the Phase-B Event Bus.
 
 Replaces _FakeVar in all paths:
-  - RuleSnapshot / MtfBehaviorRuleSnapshot replace dict[str, _FakeVar]
+  - RuleSnapshot replaces dict[str, _FakeVar]
   - EngineState replaces the four mutable dicts on QuantBotApp
   - WaterfallProgressEvent, WaterfallErrorEvent, WaterfallResultEvent replace
     the 19-positional-arg _waterfall_done callback
@@ -41,23 +41,6 @@ class RuleSnapshot:
     def __post_init__(self) -> None:
         if not self.rule_tf:
             object.__setattr__(self, "rule_tf", self.tf)
-
-
-@dataclass(frozen=True)
-class MtfBehaviorRuleSnapshot:
-    """Immutable snapshot of one MTF behavior rule.
-
-    threshold / min_crosses / lookback stored as str; callers cast at use time
-    (float(r.threshold), int(r.min_crosses), int(r.lookback)) to preserve the
-    same graceful-exception fallback pattern as the original code.
-    """
-    active:      int
-    tf:          str
-    direction:   str
-    logic:       str
-    threshold:   str
-    min_crosses: str
-    lookback:    str
 
 
 # ── Engine state ──────────────────────────────────────────────────────────────
@@ -151,7 +134,6 @@ class WaterfallResultEvent:
 
 __all__ = [
     "RuleSnapshot",
-    "MtfBehaviorRuleSnapshot",
     "EngineState",
     "WaterfallProgressEvent",
     "WaterfallErrorEvent",

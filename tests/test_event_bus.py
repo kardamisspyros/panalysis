@@ -11,7 +11,6 @@ import pytest
 from event_bus import EventBus
 from engine_events import (
     RuleSnapshot,
-    MtfBehaviorRuleSnapshot,
     EngineState,
     WaterfallProgressEvent,
     WaterfallErrorEvent,
@@ -269,26 +268,6 @@ class TestRuleSnapshot:
         assert r.rule_tf == "60"
         assert r.tf == "15"
 
-
-# ─── MtfBehaviorRuleSnapshot ─────────────────────────────────────────────────
-
-class TestMtfBehaviorRuleSnapshot:
-    def test_frozen_prevents_mutation(self):
-        r = MtfBehaviorRuleSnapshot(
-            active=1, tf="15", direction="BULL",
-            logic="AND", threshold="40", min_crosses="2", lookback="50",
-        )
-        with pytest.raises(Exception):
-            r.active = 0  # type: ignore[misc]
-
-    def test_fields_accessible(self):
-        r = MtfBehaviorRuleSnapshot(
-            active=1, tf="15", direction="BEAR",
-            logic="OR", threshold="30.0", min_crosses="3", lookback="100",
-        )
-        assert r.direction == "BEAR"
-        assert float(r.threshold) == 30.0
-        assert int(r.min_crosses) == 3
 
 
 # ─── EngineState ─────────────────────────────────────────────────────────────

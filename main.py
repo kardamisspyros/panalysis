@@ -60,7 +60,6 @@ class QuantBotApp(ctk.CTk, UIBuilderMixin, BotEngineMixin, ChartingMixin):
         self.notifier      = TelegramNotifier()
         self.signal_logger = SignalLogger()
         self.rules_list              = []
-        self.mtf_behavior_rules_list = []
         self.is_live         = False
 
         # Immutable engine state (replaces four mutable dicts)
