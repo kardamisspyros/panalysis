@@ -37,6 +37,20 @@ class ChartingMixin:
                        c=colors, s=15, zorder=5)
         ax_mtf.axhline(0, color="white", linestyle="--", alpha=0.3)
 
+        # ── Phase D5: Kalman-smoothed Ŝ overlay (dashed) ──────────────────────
+        if getattr(self, "kalman_var", None) and self.kalman_var.get() == 1:
+            try:
+                from kalman_filter import KalmanConfig, LocalLevelFilter
+                _q = float(self.kalman_Q_entry.get() or "0.0001")
+                _r = float(self.kalman_R_entry.get() or "0.01")
+                _kf = LocalLevelFilter(KalmanConfig(Q=_q, R=_r))
+                _s_hat = [(_kf.step(float(_s)))[0] for _s in df["MTF_Score"]]
+                ax_mtf.step(df["Time"], _s_hat, color="#ffd54f",
+                            linewidth=1.2, alpha=0.9, where="post",
+                            linestyle="--", label="Ŝ (Kalman)")
+            except Exception as _exc:
+                logger.debug("Kalman overlay skipped: %s", _exc)
+
         if threshold is None:
             try:
                 threshold = int(self.threshold_tf1_entry.get())

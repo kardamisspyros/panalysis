@@ -1592,6 +1592,39 @@ class UIBuilderMixin:
             command=self._refresh_regime_badge,
         ).pack(anchor="w", padx=12, pady=(0, 10))
 
+        # ── Card: Kalman Smoothing (Phase D) ───────────────────────────────────
+        _kalc = ctk.CTkFrame(self.controls_side, fg_color=_BG2, corner_radius=8)
+        _kalc.pack(fill="x", padx=6, pady=4)
+        _card_hdr(_kalc, "Kalman Smoothing (Ŝ)")
+
+        self.kalman_var = ctk.IntVar(value=0)
+        ctk.CTkCheckBox(
+            _kalc, text="Enable Kalman smoothing",
+            variable=self.kalman_var,
+            fg_color=_GRN, hover_color=_GRN2, checkmark_color=_T1,
+            text_color=_T1, font=("Arial", 11),
+        ).pack(anchor="w", padx=12, pady=(0, 6))
+
+        _kq_row = ctk.CTkFrame(_kalc, fg_color="transparent")
+        _kq_row.pack(fill="x", padx=12, pady=(0, 4))
+        ctk.CTkLabel(_kq_row, text="Q (process):", font=("Arial", 10),
+                     text_color=_T2, width=80).pack(side="left")
+        self.kalman_Q_entry = ctk.CTkEntry(_kq_row, width=80, **_en())
+        self.kalman_Q_entry.insert(0, "0.0001")
+        self.kalman_Q_entry.pack(side="left", padx=(2, 0))
+
+        _kr_row = ctk.CTkFrame(_kalc, fg_color="transparent")
+        _kr_row.pack(fill="x", padx=12, pady=(0, 4))
+        ctk.CTkLabel(_kr_row, text="R (noise):", font=("Arial", 10),
+                     text_color=_T2, width=80).pack(side="left")
+        self.kalman_R_entry = ctk.CTkEntry(_kr_row, width=80, **_en())
+        self.kalman_R_entry.insert(0, "0.01")
+        self.kalman_R_entry.pack(side="left", padx=(2, 0))
+
+        ctk.CTkLabel(_kalc, text="Higher Q/R → less lag. Crossover runs on Ŝ.",
+                     font=("Arial", 9), text_color=_T3
+                     ).pack(anchor="w", padx=12, pady=(0, 10))
+
         # ── Card: System Controls ──────────────────────────────────────────────
         _sysc = ctk.CTkFrame(self.controls_side, fg_color=_BG2, corner_radius=8)
         _sysc.pack(fill="x", padx=6, pady=4)
@@ -2485,9 +2518,9 @@ class UIBuilderMixin:
             "chart_tf2":        self.chart_tf2_menu.get(),
             "assets":           self.asset_entry.get(),
             "quant": {
-                "use_kalman":           _qcfg.use_kalman,
-                "kalman_Q":             _qcfg.kalman_Q,
-                "kalman_R":             _qcfg.kalman_R,
+                "use_kalman":           bool(self.kalman_var.get()),
+                "kalman_Q":             float(self.kalman_Q_entry.get() or "0.0001"),
+                "kalman_R":             float(self.kalman_R_entry.get() or "0.01"),
                 "use_garch_threshold":  _qcfg.use_garch_threshold,
                 "garch_gamma":          _qcfg.garch_gamma,
                 "garch_T_min_factor":   _qcfg.garch_T_min_factor,
@@ -2598,6 +2631,12 @@ class UIBuilderMixin:
             self.hmm_gate_var.set(1 if _use_hmm else 0)
             self.hmm_tau_slider.set(_hmm_tau)
             self.hmm_tau_lbl.configure(text=f"{_hmm_tau:.2f}")
+            # Sync Kalman widgets (D5)
+            self.kalman_var.set(1 if _q.get("use_kalman", False) else 0)
+            self.kalman_Q_entry.delete(0, "end")
+            self.kalman_Q_entry.insert(0, str(_q.get("kalman_Q", 1e-4)))
+            self.kalman_R_entry.delete(0, "end")
+            self.kalman_R_entry.insert(0, str(_q.get("kalman_R", 1e-2)))
             self.after(0, self._refresh_regime_badge)
             self.vol_targeting_var.set(1 if meta.get("use_vol_targeting", False) else 0)
             self.vol_target_vol_entry.delete(0, "end")
