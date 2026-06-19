@@ -15,7 +15,7 @@ from analytics.portfolio_schema import OptionPosition, Portfolio, StockPosition
 
 logger = logging.getLogger("QuantBot.IVEngine")
 
-HV_WINDOWS   = [9, 21, 42, 89, 200]
+HV_WINDOWS   = [9, 21, 42, 55, 89, 200]
 IV_RANK_LOW  = 30
 IV_RANK_HIGH = 70
 _ANNUALISE   = 252
@@ -25,6 +25,7 @@ HV_COLORS = {
     9:   "#90caf9",   # lightest
     21:  "#64b5f6",
     42:  "#1e88e5",
+    55:  "#1976d2",
     89:  "#1565c0",
     200: "#0d47a1",   # darkest
 }
@@ -45,11 +46,17 @@ def _get_conn() -> sqlite3.Connection:
             hv9           REAL,
             hv21          REAL,
             hv42          REAL,
+            hv55          REAL,
             hv89          REAL,
             hv200         REAL,
             UNIQUE(ticker, snapshot_date)
         )
     """)
+    # Migrate existing DBs that predate hv55
+    try:
+        conn.execute("ALTER TABLE iv_snapshots ADD COLUMN hv55 REAL")
+    except sqlite3.OperationalError:
+        pass
     conn.commit()
     return conn
 
@@ -64,8 +71,8 @@ def save_iv_snapshot(
             conn.execute(
                 """
                 INSERT OR REPLACE INTO iv_snapshots
-                    (ticker, snapshot_date, current_iv, hv9, hv21, hv42, hv89, hv200)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (ticker, snapshot_date, current_iv, hv9, hv21, hv42, hv55, hv89, hv200)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ticker,
@@ -74,6 +81,7 @@ def save_iv_snapshot(
                     hv_values.get(9),
                     hv_values.get(21),
                     hv_values.get(42),
+                    hv_values.get(55),
                     hv_values.get(89),
                     hv_values.get(200),
                 ),

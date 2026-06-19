@@ -810,7 +810,7 @@ class PortfolioRiskTab(ctk.CTkFrame):
         h1, l1 = ax1.get_legend_handles_labels()
         h2, l2 = ax1_r.get_legend_handles_labels()
         ax1.legend(h1 + h2, l1 + l2, fontsize=8, loc="upper left", framealpha=0.6)
-        ax1.set_title(f"{m.ticker} — Price & HV Cone (9 / 21 / 42 / 89 / 200)",
+        ax1.set_title(f"{m.ticker} — Price & HV Cone (9 / 21 / 42 / 55 / 89 / 200)",
                       fontsize=10, loc="left", color=_T1, pad=4)
 
         ax1.xaxis.set_major_formatter(mdates.DateFormatter("%b '%y"))
