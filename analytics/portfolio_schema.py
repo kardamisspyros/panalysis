@@ -1,9 +1,23 @@
 from __future__ import annotations
 
-from datetime import date
-from typing import Annotated, List, Literal, Union
+from datetime import date, datetime
+from typing import Annotated, Any, List, Literal, Union
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+def _parse_date(v: Any) -> date:
+    if isinstance(v, date) and not isinstance(v, datetime):
+        return v
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, str):
+        for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%m/%d/%Y"):
+            try:
+                return datetime.strptime(v, fmt).date()
+            except ValueError:
+                continue
+    raise ValueError(f"Cannot parse date: {v!r}")
 
 
 class StockPosition(BaseModel):
@@ -13,6 +27,11 @@ class StockPosition(BaseModel):
     avg_cost: float = Field(..., gt=0)
     entry_date: date
     currency: str = "USD"
+
+    @field_validator("entry_date", mode="before")
+    @classmethod
+    def _parse_entry_date(cls, v: Any) -> date:
+        return _parse_date(v)
 
 
 class OptionPosition(BaseModel):
@@ -25,6 +44,11 @@ class OptionPosition(BaseModel):
     avg_cost: float = Field(..., ge=0)
     entry_date: date
     currency: str = "USD"
+
+    @field_validator("entry_date", "expiry", mode="before")
+    @classmethod
+    def _parse_dates(cls, v: Any) -> date:
+        return _parse_date(v)
 
 
 Position = Annotated[

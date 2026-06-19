@@ -8,7 +8,7 @@
       "ticker": "AAPL",
       "position_type": "stock",
       "shares": 10,
-      "avg_cost": 175.00,
+      "avg_cost": 175.0,
       "entry_date": "2025-01-15",
       "currency": "USD"
     },
@@ -16,7 +16,7 @@
       "ticker": "SPY",
       "position_type": "etf",
       "shares": 5,
-      "avg_cost": 480.00,
+      "avg_cost": 480.0,
       "entry_date": "2025-01-20",
       "currency": "USD"
     },
@@ -27,8 +27,24 @@
       "strike": 180.0,
       "expiry": "2026-12-19",
       "contracts": 2,
-      "avg_cost": 3.50,
+      "avg_cost": 3.5,
       "entry_date": "2025-01-15",
+      "currency": "USD"
+    },
+    {
+      "ticker": "NOV",
+      "position_type": "stock",
+      "shares": 100.0,
+      "avg_cost": 40.0,
+      "entry_date": "2026-06-10",
+      "currency": "USD"
+    },
+    {
+      "ticker": "NVO",
+      "position_type": "stock",
+      "shares": 100.0,
+      "avg_cost": 36.29,
+      "entry_date": "2026-03-30",
       "currency": "USD"
     }
   ]

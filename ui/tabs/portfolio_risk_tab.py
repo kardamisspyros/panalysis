@@ -6,10 +6,13 @@ from datetime import datetime
 from typing import Optional
 
 import customtkinter as ctk
+import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
+import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
 from analytics.risk_engine import RiskEngine, RiskReport
+from analytics.risk_history import RiskHistoryEngine, RiskHistoryReport
 from connectors.base_connector import BaseConnector
 from connectors.ibkr_connector import IBKRConnector
 from connectors.yfinance_connector import YFinanceConnector
@@ -44,8 +47,10 @@ class PortfolioRiskTab(ctk.CTkFrame):
         super().__init__(parent, fg_color=_BG0, **kwargs)
 
         self._connector: BaseConnector = YFinanceConnector()
-        self._risk_engine = RiskEngine()
-        self._report: Optional[RiskReport] = None
+        self._risk_engine    = RiskEngine()
+        self._history_engine = RiskHistoryEngine()
+        self._report:         Optional[RiskReport]        = None
+        self._history_report: Optional[RiskHistoryReport] = None
         self._loading = False
 
         self._build_top_bar()
@@ -221,6 +226,7 @@ class PortfolioRiskTab(ctk.CTkFrame):
         self._tab_greeks  = self._risk_tabs.add("Greeks")
         self._tab_metrics = self._risk_tabs.add("Risk Metrics")
         self._tab_corr    = self._risk_tabs.add("Correlation")
+        self._tab_history = self._risk_tabs.add("📊 History")
 
         self._greeks_scroll = ctk.CTkScrollableFrame(
             self._tab_greeks, fg_color=_BG2
@@ -234,6 +240,8 @@ class PortfolioRiskTab(ctk.CTkFrame):
 
         self._corr_frame = ctk.CTkFrame(self._tab_corr, fg_color=_BG2)
         self._corr_frame.pack(fill="both", expand=True, padx=4, pady=4)
+
+        self._build_history_tab()
 
     def _render_risk_panels(self, report: RiskReport) -> None:
         self._render_greeks(report)
@@ -335,6 +343,189 @@ class PortfolioRiskTab(ctk.CTkFrame):
         canvas.get_tk_widget().pack(fill="both", expand=True)
         plt.close(fig)
 
+    # ── History Tab ───────────────────────────────────────────────────────────
+
+    def _build_history_tab(self) -> None:
+        # Controls bar
+        ctrl = ctk.CTkFrame(self._tab_history, fg_color=_BG1, corner_radius=0)
+        ctrl.pack(fill="x", padx=0, pady=(0, 4))
+
+        ctk.CTkLabel(ctrl, text="Period:", font=_FONT_SM, text_color=_T2).pack(
+            side="left", padx=(12, 4), pady=8)
+        self._hist_period_btn = ctk.CTkSegmentedButton(
+            ctrl,
+            values=["1M", "3M", "6M", "1Y"],
+            command=self._on_period_change,
+            fg_color=_BG3,
+            selected_color=_T1,
+            selected_hover_color=_T2,
+            text_color=_T1,
+            font=_FONT_SM,
+            width=180,
+        )
+        self._hist_period_btn.set("1Y")
+        self._hist_period_btn.pack(side="left", padx=(0, 16), pady=8)
+
+        ctk.CTkLabel(ctrl, text="Rolling:", font=_FONT_SM, text_color=_T2).pack(
+            side="left", padx=(0, 4), pady=8)
+        self._hist_window_btn = ctk.CTkSegmentedButton(
+            ctrl,
+            values=["20d", "30d", "60d", "90d"],
+            command=self._on_window_change,
+            fg_color=_BG3,
+            selected_color=_T1,
+            selected_hover_color=_T2,
+            text_color=_T1,
+            font=_FONT_SM,
+            width=200,
+        )
+        self._hist_window_btn.set("30d")
+        self._hist_window_btn.pack(side="left", pady=8)
+
+        # Canvas container — chart fills here
+        self._history_canvas_frame = ctk.CTkFrame(
+            self._tab_history, fg_color=_BG2, corner_radius=0
+        )
+        self._history_canvas_frame.pack(fill="both", expand=True)
+
+        # Placeholder shown before first Refresh
+        self._history_placeholder = ctk.CTkLabel(
+            self._history_canvas_frame,
+            text="Press Refresh to load historical analysis.",
+            font=_FONT_N,
+            text_color=_T3,
+        )
+        self._history_placeholder.pack(expand=True)
+
+    def _on_period_change(self, value: str) -> None:
+        window = int(self._hist_window_btn.get().replace("d", ""))
+        self._render_history(value, window)
+
+    def _on_window_change(self, value: str) -> None:
+        period = self._hist_period_btn.get()
+        window = int(value.replace("d", ""))
+        self._render_history(period, window)
+
+    def _render_history(self, period: str, window: int) -> None:
+        for w in self._history_canvas_frame.winfo_children():
+            w.destroy()
+
+        if self._history_report is None:
+            ctk.CTkLabel(
+                self._history_canvas_frame,
+                text="Press Refresh to load historical analysis.",
+                font=_FONT_N, text_color=_T3,
+            ).pack(expand=True)
+            return
+
+        data = self._history_report.slice_and_compute(period, window)
+
+        if data is None:
+            ctk.CTkLabel(
+                self._history_canvas_frame,
+                text=f"Not enough data for {period} period with {window}d window.\n"
+                     "Try a longer period or shorter rolling window.",
+                font=_FONT_N, text_color=_T3,
+            ).pack(expand=True)
+            return
+
+        self._draw_history_figure(data, period, window)
+
+    def _draw_history_figure(self, data: dict, period: str, window: int) -> None:
+        fig, axes = plt.subplots(
+            5, 1,
+            sharex=True,
+            figsize=(12, 11),
+            gridspec_kw={"height_ratios": [2.5, 1.5, 1.5, 1.5, 1.5], "hspace": 0.06},
+        )
+        fig.patch.set_facecolor(_BG2)
+
+        # ── 1. Equity Curve ────────────────────────────────────────────────────
+        ax = axes[0]
+        eq  = data["equity"]  * 100
+        bch = data["benchmark"] * 100
+        ax.plot(eq.index,  eq,  color="#1565c0", linewidth=1.6, label="Portfolio", zorder=3)
+        ax.plot(bch.index, bch, color="#888888", linewidth=1.2, linestyle="--",
+                label="SPY", alpha=0.85, zorder=2)
+        ax.axhline(0, color=_BG3, linewidth=0.8)
+        ax.fill_between(eq.index, eq, 0,
+                        where=(eq >= 0), color="#1565c0", alpha=0.08, zorder=1)
+        ax.fill_between(eq.index, eq, 0,
+                        where=(eq < 0),  color=_RED,     alpha=0.10, zorder=1)
+        ax.set_ylabel("Return (%)", fontsize=9, color=_T2)
+        ax.set_title("Equity Curve vs SPY", fontsize=10, loc="left", color=_T1, pad=4)
+        ax.legend(fontsize=8, loc="upper left", framealpha=0.6)
+
+        # ── 2. Drawdown ────────────────────────────────────────────────────────
+        ax = axes[1]
+        dd = data["drawdown"] * 100
+        ax.fill_between(dd.index, dd, 0, color=_RED, alpha=0.35, zorder=1)
+        ax.plot(dd.index, dd, color=_RED, linewidth=1.0, zorder=2)
+        ax.set_ylabel("Drawdown (%)", fontsize=9, color=_T2)
+        ax.set_title("Drawdown", fontsize=10, loc="left", color=_T1, pad=4)
+
+        # ── 3. Rolling Sharpe + Sortino ────────────────────────────────────────
+        ax = axes[2]
+        sh = data["sharpe"]
+        so = data["sortino"]
+        ax.plot(sh.index, sh, color=_GRN,     linewidth=1.4, label=f"Sharpe ({window}d)", zorder=3)
+        ax.plot(so.index, so, color="#1565c0", linewidth=1.1, linestyle="--",
+                label=f"Sortino ({window}d)", alpha=0.85, zorder=2)
+        ax.axhline(0, color=_BG3, linewidth=0.8)
+        ax.axhline(1, color=_GRN, linewidth=0.6, linestyle=":", alpha=0.6)
+        ax.set_ylabel("Ratio", fontsize=9, color=_T2)
+        ax.set_title("Rolling Sharpe / Sortino", fontsize=10, loc="left", color=_T1, pad=4)
+        ax.legend(fontsize=8, loc="upper left", framealpha=0.6)
+
+        # ── 4. Rolling VaR 95% ────────────────────────────────────────────────
+        ax = axes[3]
+        var = data["var_pct"]
+        ax.fill_between(var.index, var, 0, color="#e67e22", alpha=0.30, zorder=1)
+        ax.plot(var.index, var, color="#e67e22", linewidth=1.4,
+                label=f"VaR 95% ({window}d)", zorder=2)
+        ax.set_ylabel("VaR (%/day)", fontsize=9, color=_T2)
+        ax.set_title("Rolling VaR 95%", fontsize=10, loc="left", color=_T1, pad=4)
+        ax.legend(fontsize=8, loc="upper left", framealpha=0.6)
+
+        # ── 5. Rolling Beta ────────────────────────────────────────────────────
+        ax = axes[4]
+        beta = data["beta"]
+        ax.plot(beta.index, beta, color="#7b1fa2", linewidth=1.4,
+                label=f"Beta ({window}d)", zorder=3)
+        ax.axhline(1, color=_BG3,     linewidth=0.8, linestyle="--")
+        ax.axhline(0, color=_BG3,     linewidth=0.8)
+        ax.fill_between(beta.index, beta, 1,
+                        where=(beta > 1),  color="#7b1fa2", alpha=0.08)
+        ax.fill_between(beta.index, beta, 1,
+                        where=(beta <= 1), color="#888888", alpha=0.06)
+        ax.set_ylabel("Beta vs SPY", fontsize=9, color=_T2)
+        ax.set_title("Rolling Beta", fontsize=10, loc="left", color=_T1, pad=4)
+        ax.legend(fontsize=8, loc="upper left", framealpha=0.6)
+
+        # ── Common axis styling ────────────────────────────────────────────────
+        for ax in axes:
+            ax.set_facecolor(_BG1)
+            ax.tick_params(labelsize=8, colors=_T2, length=3)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            ax.spines["left"].set_color(_BG3)
+            ax.spines["bottom"].set_color(_BG3)
+            ax.grid(True, color=_BG3, linewidth=0.5, alpha=0.8)
+            ax.yaxis.tick_right()
+            ax.yaxis.set_label_position("left")
+
+        # X-axis date formatting on bottom panel only
+        axes[-1].xaxis.set_major_formatter(mdates.DateFormatter("%b '%y"))
+        axes[-1].xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=10))
+        fig.autofmt_xdate(rotation=25, ha="right")
+
+        fig.tight_layout(pad=1.2)
+
+        canvas = FigureCanvasTkAgg(fig, master=self._history_canvas_frame)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill="both", expand=True)
+        plt.close(fig)
+
     # ── Top Bar Summary ───────────────────────────────────────────────────────
 
     def _update_summary(self, report: RiskReport) -> None:
@@ -373,8 +564,9 @@ class PortfolioRiskTab(ctk.CTkFrame):
     def _fetch_and_render(self) -> None:
         try:
             portfolio, market_data = self._connector.get_portfolio()
-            report = self._risk_engine.calculate(portfolio, market_data)
-            self.after(0, self._apply_report, report)
+            report         = self._risk_engine.calculate(portfolio, market_data)
+            history_report = self._history_engine.compute(portfolio, report.total_market_value)
+            self.after(0, self._apply_report, report, history_report)
         except (ConnectionError, PermissionError) as exc:
             self.after(0, self._show_error, str(exc))
         except Exception as exc:
@@ -383,11 +575,20 @@ class PortfolioRiskTab(ctk.CTkFrame):
         finally:
             self._loading = False
 
-    def _apply_report(self, report: RiskReport) -> None:
-        self._report = report
+    def _apply_report(
+        self,
+        report: RiskReport,
+        history_report: Optional[RiskHistoryReport] = None,
+    ) -> None:
+        self._report         = report
+        self._history_report = history_report
         self._update_summary(report)
         self._render_positions(report)
         self._render_risk_panels(report)
+        # Render history with current selector values
+        period = self._hist_period_btn.get()
+        window = int(self._hist_window_btn.get().replace("d", ""))
+        self._render_history(period, window)
 
     def _show_error(self, msg: str) -> None:
         for w in self._positions_scroll.winfo_children():
