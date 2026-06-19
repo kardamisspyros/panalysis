@@ -1,19 +1,30 @@
 ﻿from __future__ import annotations
 
+import json
 import logging
 import threading
 from datetime import date, datetime
+from pathlib import Path
 from typing import Optional
 
 import customtkinter as ctk
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
-import numpy as np
+import pandas as pd
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
 from analytics.portfolio_schema import Portfolio, _parse_date
-from analytics.risk_engine import RiskEngine, RiskReport
+from analytics.risk_engine import MarketHistoryCache, RiskEngine, RiskReport
 from analytics.risk_history import RiskHistoryEngine, RiskHistoryReport
+from analytics.scenario_engine import ScenarioEngine, ScenarioResult
+from analytics.volatility_engine import (
+    HV_COLORS,
+    HV_WINDOWS,
+    IV_RANK_HIGH,
+    IV_RANK_LOW,
+    IVReport,
+    VolatilityEngine,
+)
 from connectors.base_connector import BaseConnector
 from connectors.ibkr_connector import IBKRConnector
 from connectors.yfinance_connector import YFinanceConnector
@@ -30,14 +41,36 @@ _T2  = "#444444"
 _T3  = "#888888"
 _GRN = "#28a745"
 _RED = "#dc3545"
+_AMBER_BG = "#fff3cd"   # DTE ≤ 14 row tint
+_RED_BG   = "#f8d7da"   # DTE ≤ 7 row tint (gamma-urgency)
 
 _FONT_H  = ("Arial", 12, "bold")
 _FONT_B  = ("Arial", 11, "bold")
 _FONT_N  = ("Arial", 11)
 _FONT_SM = ("Arial", 10)
 
+def _dte_tint(dte: int) -> Optional[str]:
+    """Gamma-urgency row tint by days-to-expiry (§2.5): red ≤ 7, amber ≤ 14."""
+    if dte <= 7:
+        return _RED_BG
+    if dte <= 14:
+        return _AMBER_BG
+    return None
+
+
+def _greek_limit_breaches(
+    limits: dict, net_delta: float, total_theta: float
+) -> tuple[bool, bool]:
+    """(delta_breach, theta_breach) vs configured caps (§2.6). Absent key = no cap.
+    theta is a *floor* (long options decay negative), delta an absolute cap."""
+    delta_breach = "max_abs_net_delta" in limits and abs(net_delta) > limits["max_abs_net_delta"]
+    theta_breach = "min_total_theta" in limits and total_theta < limits["min_total_theta"]
+    return delta_breach, theta_breach
+
+
 _STOCK_COLS  = ["", "Ticker", "Type", "Shares", "Avg Cost", "Price", "P&L $", "P&L %", "Weight", "Beta"]
-_OPTION_COLS = ["", "Ticker", "Type", "Strike", "Expiry", "Contracts", "Avg Prem", "Curr Prem", "P&L $", "Delta", "Theta", "Vega", "IV"]
+# Δ/Γ are per-share; Θ/V are position-dollar scaled (see greeks_engine convention).
+_OPTION_COLS = ["", "Ticker", "Type", "Strike", "Expiry", "DTE", "Contracts", "Avg Prem", "Curr Prem", "P&L $", "Δ (sh)", "Θ ($)", "V ($)", "IV"]
 
 
 
@@ -48,20 +81,42 @@ class PortfolioRiskTab(ctk.CTkFrame):
         super().__init__(parent, fg_color=_BG0, **kwargs)
 
         self._connector: BaseConnector = YFinanceConnector()
-        self._risk_engine    = RiskEngine()
-        self._history_engine = RiskHistoryEngine()
+        self._risk_engine     = RiskEngine()
+        self._history_engine  = RiskHistoryEngine()
+        self._scenario_engine = ScenarioEngine()
+        self._vol_engine      = VolatilityEngine()
         self._report:         Optional[RiskReport]        = None
+        self._full_report:    Optional[RiskReport]        = None
         self._history_report: Optional[RiskHistoryReport] = None
+        self._iv_report:      Optional[IVReport]          = None
         self._loading = False
 
         # Position selection state — populated on each Refresh
         self._last_portfolio:   Optional[Portfolio] = None
         self._last_market_data: dict = {}
+        self._last_cache: Optional[MarketHistoryCache] = None
         self._pos_vars: dict[str, ctk.BooleanVar] = {}
+        self._group_collapsed: dict[str, bool] = {}
+        self._risk_limits: dict = self._load_risk_limits()
 
         self._build_top_bar()
         self._build_positions_table()
         self._build_risk_panels()
+
+    # ── Risk Limits Config ──────────────────────────────────────────────────────
+
+    def _load_risk_limits(self) -> dict:
+        """Load optional Greek caps from portfolios/risk_limits.json (§2.6).
+
+        Missing file / parse error → no limits (feature simply inert)."""
+        path = Path(__file__).resolve().parents[2] / "portfolios" / "risk_limits.json"
+        try:
+            with open(path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not load risk_limits.json: %s", exc)
+            return {}
+        return {k: v for k, v in raw.items() if not k.startswith("_") and v is not None}
 
     # ── Top Bar ───────────────────────────────────────────────────────────────
 
@@ -157,60 +212,148 @@ class PortfolioRiskTab(ctk.CTkFrame):
         for w in self._positions_scroll.winfo_children():
             w.destroy()
 
-        has_stocks  = bool(report.stock_rows)
-        has_options = bool(report.option_rows)
+        # Flat fallback: pure stock list (no options to group with).
+        if not report.option_rows:
+            if report.stock_rows:
+                self._render_header(self._positions_scroll, _STOCK_COLS)
+                for srow in report.stock_rows:
+                    pk, values, colors = self._stock_row_view(srow)
+                    self._render_pos_row(self._positions_scroll, pk, values, colors)
+            return
 
-        if has_stocks:
-            self._render_header(self._positions_scroll, _STOCK_COLS)
-            for row in report.stock_rows:
-                pnl = row.unrealized_pnl
-                pnl_pct = row.unrealized_pnl_pct
-                pnl_color = _GRN if pnl and pnl >= 0 else _RED
-                values = [
-                    row.ticker,
-                    row.position_type.upper(),
-                    f"{row.shares:.0f}",
-                    f"${row.avg_cost:.2f}",
-                    f"${row.current_price:.2f}" if row.current_price else "—",
-                    f"${pnl:.2f}" if pnl is not None else "—",
-                    f"{pnl_pct:.1f}%" if pnl_pct is not None else "—",
-                    f"{row.weight_pct:.1f}%",
-                    f"{row.beta:.2f}" if row.beta is not None else "—",
-                ]
-                colors = [_T1] * len(values)
-                colors[4] = pnl_color
-                colors[5] = pnl_color
-                pos_key = f"{row.ticker}::{row.position_type}"
-                self._render_pos_row(self._positions_scroll, pos_key, values, colors)
+        self._render_grouped(report)
 
-        if has_options:
-            if has_stocks:
-                ctk.CTkFrame(
-                    self._positions_scroll, height=1, fg_color=_BG3
-                ).pack(fill="x", padx=4, pady=4)
-            self._render_header(self._positions_scroll, _OPTION_COLS)
-            for row in report.option_rows:
-                pnl = row.unrealized_pnl
-                pnl_pct = row.unrealized_pnl_pct
-                pnl_color = _GRN if pnl and pnl >= 0 else _RED
-                values = [
-                    row.ticker,
-                    row.option_type.upper(),
-                    f"${row.strike:.0f}",
-                    str(row.expiry),
-                    str(row.contracts),
-                    f"${row.avg_cost:.2f}",
-                    f"${row.current_premium:.2f}" if row.current_premium is not None else "—",
-                    f"${pnl:.2f}" if pnl is not None else "—",
-                    f"{row.delta:.3f}" if row.delta is not None else "—",
-                    f"${row.theta:.2f}" if row.theta is not None else "—",
-                    f"${row.vega:.2f}" if row.vega is not None else "—",
-                    f"{row.iv:.1%}" if row.iv is not None else "—",
-                ]
-                colors = [_T1] * len(values)
-                colors[7] = pnl_color
-                pos_key = f"{row.ticker}::option"
-                self._render_pos_row(self._positions_scroll, pos_key, values, colors)
+    def _stock_row_view(self, row) -> tuple[str, list[str], list[str]]:
+        pnl = row.unrealized_pnl
+        pnl_pct = row.unrealized_pnl_pct
+        pnl_color = _GRN if pnl and pnl >= 0 else _RED
+        values = [
+            row.ticker,
+            row.position_type.upper(),
+            f"{row.shares:.0f}",
+            f"${row.avg_cost:.2f}",
+            f"${row.current_price:.2f}" if row.current_price else "—",
+            f"${pnl:.2f}" if pnl is not None else "—",
+            f"{pnl_pct:.1f}%" if pnl_pct is not None else "—",
+            f"{row.weight_pct:.1f}%",
+            f"{row.beta:.2f}" if row.beta is not None else "—",
+        ]
+        colors = [_T1] * len(values)
+        colors[4] = colors[5] = pnl_color
+        return f"{row.ticker}::{row.position_type}", values, colors
+
+    def _option_row_view(self, row) -> tuple[str, list[str], list[str], Optional[str]]:
+        pnl = row.unrealized_pnl
+        pnl_color = _GRN if pnl and pnl >= 0 else _RED
+        dte = (row.expiry - date.today()).days
+        row_bg = _dte_tint(dte)
+        values = [
+            row.ticker,
+            row.option_type.upper(),
+            f"${row.strike:.0f}",
+            str(row.expiry),
+            str(dte),
+            str(row.contracts),
+            f"${row.avg_cost:.2f}",
+            f"${row.current_premium:.2f}" if row.current_premium is not None else "—",
+            f"${pnl:.2f}" if pnl is not None else "—",
+            f"{row.delta:.3f}" if row.delta is not None else "—",
+            f"${row.theta:.2f}" if row.theta is not None else "—",
+            f"${row.vega:.2f}" if row.vega is not None else "—",
+            f"{row.iv:.1%}" if row.iv is not None else "—",
+        ]
+        colors = [_T1] * len(values)
+        colors[8] = pnl_color
+        return f"{row.ticker}::option", values, colors, row_bg
+
+    def _render_grouped(self, report: RiskReport) -> None:
+        groups: dict[str, dict] = {}
+        for srow in report.stock_rows:
+            groups.setdefault(srow.ticker.upper(), {"stock": None, "options": []})["stock"] = srow
+        for orow in report.option_rows:
+            groups.setdefault(orow.ticker.upper(), {"stock": None, "options": []})["options"].append(orow)
+
+        for ticker in sorted(groups):
+            g = groups[ticker]
+            stock = g["stock"]
+            opts = g["options"]
+
+            mv = (stock.market_value or 0.0 if stock else 0.0) + sum(
+                o.market_value or 0.0 for o in opts
+            )
+            pnl = (stock.unrealized_pnl or 0.0 if stock else 0.0) + sum(
+                o.unrealized_pnl or 0.0 for o in opts
+            )
+            # Group delta: stock shares (Δ 1/share) + option position deltas.
+            delta = (stock.shares if stock else 0.0) + sum(
+                (o.delta or 0.0) * o.contracts * 100 for o in opts
+            )
+
+            member_keys = []
+            if stock:
+                member_keys.append(f"{stock.ticker}::{stock.position_type}")
+            member_keys += [f"{o.ticker}::option" for o in opts]
+
+            self._render_group_header(ticker, mv, pnl, delta, member_keys)
+
+            if self._group_collapsed.get(ticker, False):
+                continue
+            if stock:
+                self._render_header(self._positions_scroll, _STOCK_COLS)
+                pk, values, colors = self._stock_row_view(stock)
+                self._render_pos_row(self._positions_scroll, pk, values, colors)
+            if opts:
+                self._render_header(self._positions_scroll, _OPTION_COLS)
+                for orow in opts:
+                    pk, values, colors, row_bg = self._option_row_view(orow)
+                    self._render_pos_row(self._positions_scroll, pk, values, colors, row_bg=row_bg)
+
+    def _render_group_header(
+        self, ticker: str, mv: float, pnl: float, delta: float, member_keys: list[str]
+    ) -> None:
+        collapsed = self._group_collapsed.get(ticker, False)
+        bar = ctk.CTkFrame(self._positions_scroll, fg_color=_BG3, corner_radius=4)
+        bar.pack(fill="x", padx=4, pady=(6, 0))
+
+        ctk.CTkButton(
+            bar, text="▶" if collapsed else "▼", width=24, height=22,
+            fg_color=_BG3, hover_color="#cccccc", text_color=_T1, font=_FONT_B,
+            corner_radius=4, command=lambda t=ticker: self._on_group_toggle(t),
+        ).pack(side="left", padx=(4, 0), pady=2)
+
+        all_selected = bool(member_keys) and all(
+            self._pos_vars[k].get() for k in member_keys if k in self._pos_vars
+        )
+        grp_var = ctk.BooleanVar(value=all_selected)
+        ctk.CTkCheckBox(
+            bar, text="", variable=grp_var, width=24,
+            checkbox_width=16, checkbox_height=16,
+            fg_color=_T1, hover_color=_T2, border_color=_BG1,
+            command=lambda t=ticker, v=grp_var: self._on_group_select(t, v),
+        ).pack(side="left", padx=(2, 6), pady=2)
+
+        pnl_color = _GRN if pnl >= 0 else _RED
+        for text, color, width in [
+            (ticker, _T1, 64),
+            (f"MV ${mv:,.0f}", _T2, 110),
+            (f"P&L ${pnl:+,.0f}", pnl_color, 120),
+            (f"Δ {delta:,.0f}", _T2, 90),
+        ]:
+            ctk.CTkLabel(
+                bar, text=text, font=_FONT_B, text_color=color, anchor="w", width=width
+            ).pack(side="left", padx=6, pady=2)
+
+    def _on_group_toggle(self, ticker: str) -> None:
+        self._group_collapsed[ticker] = not self._group_collapsed.get(ticker, False)
+        if self._full_report is not None:
+            self._render_positions(self._full_report)
+
+    def _on_group_select(self, ticker: str, var: ctk.BooleanVar) -> None:
+        target = var.get()
+        for k in self._pos_vars:
+            if k.split("::")[0].upper() == ticker:
+                self._pos_vars[k].set(target)
+        self._on_position_toggle()
 
     def _render_header(self, parent: ctk.CTkScrollableFrame, cols: list[str]) -> None:
         hdr = ctk.CTkFrame(parent, fg_color=_BG3, corner_radius=4)
@@ -232,11 +375,12 @@ class PortfolioRiskTab(ctk.CTkFrame):
         pos_key: str,
         values: list[str],
         colors: list[str],
+        row_bg: Optional[str] = None,
     ) -> None:
         if pos_key not in self._pos_vars:
             self._pos_vars[pos_key] = ctk.BooleanVar(value=True)
 
-        row = ctk.CTkFrame(parent, fg_color=_BG1, corner_radius=0)
+        row = ctk.CTkFrame(parent, fg_color=row_bg or _BG1, corner_radius=0)
         row.pack(fill="x", padx=4, pady=1)
 
         ctk.CTkCheckBox(
@@ -281,10 +425,12 @@ class PortfolioRiskTab(ctk.CTkFrame):
         )
         self._risk_tabs.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
-        self._tab_greeks  = self._risk_tabs.add("Greeks")
-        self._tab_metrics = self._risk_tabs.add("Risk Metrics")
-        self._tab_corr    = self._risk_tabs.add("Correlation")
-        self._tab_history = self._risk_tabs.add("📊 History")
+        self._tab_greeks   = self._risk_tabs.add("Greeks")
+        self._tab_metrics  = self._risk_tabs.add("Risk Metrics")
+        self._tab_corr     = self._risk_tabs.add("Correlation")
+        self._tab_scenario = self._risk_tabs.add("🎯 Scenario")
+        self._tab_vol      = self._risk_tabs.add("📈 Volatility")
+        self._tab_history  = self._risk_tabs.add("📊 History")
 
         self._greeks_scroll = ctk.CTkScrollableFrame(
             self._tab_greeks, fg_color=_BG2
@@ -299,6 +445,8 @@ class PortfolioRiskTab(ctk.CTkFrame):
         self._corr_frame = ctk.CTkFrame(self._tab_corr, fg_color=_BG2)
         self._corr_frame.pack(fill="both", expand=True, padx=4, pady=4)
 
+        self._build_scenario_tab()
+        self._build_volatility_tab()
         self._build_history_tab()
 
     def _render_risk_panels(self, report: RiskReport) -> None:
@@ -347,11 +495,11 @@ class PortfolioRiskTab(ctk.CTkFrame):
             w.destroy()
 
         pairs = [
-            ("VaR 95% (1-day)",    f"${report.var_95_1day:,.0f}"),
-            ("Sharpe Ratio",       f"{report.sharpe_ratio:.2f}"),
-            ("Sortino Ratio",      f"{report.sortino_ratio:.2f}"),
-            ("Max Drawdown",       f"{report.max_drawdown:.1%}"),
-            ("Beta-Wtd Delta",     f"{report.beta_weighted_delta:.3f}"),
+            ("VaR 95% (1-day, $)",          f"${report.var_95_1day:,.0f}"),
+            ("Sharpe Ratio",                f"{report.sharpe_ratio:.2f}"),
+            ("Sortino Ratio",               f"{report.sortino_ratio:.2f}"),
+            ("Max Drawdown",                f"{report.max_drawdown:.1%}"),
+            ("Beta-Wtd Delta ($, SPY-β)",   f"${report.beta_weighted_delta:,.0f}"),
         ]
         for label, val in pairs:
             row = ctk.CTkFrame(self._metrics_frame, fg_color=_BG1, corner_radius=4)
@@ -368,6 +516,19 @@ class PortfolioRiskTab(ctk.CTkFrame):
                 row.pack(fill="x", padx=4, pady=2)
                 ctk.CTkLabel(row, text=sector, font=_FONT_N, text_color=_T2, width=180, anchor="w").pack(side="left", padx=8, pady=4)
                 ctk.CTkLabel(row, text=f"{wt:.1f}%", font=_FONT_B, text_color=_T1, anchor="w").pack(side="left", padx=8)
+
+        if report.risk_contributions:
+            ctk.CTkLabel(
+                self._metrics_frame, text="Contribution to Risk", font=_FONT_H, text_color=_T1
+            ).pack(anchor="w", padx=8, pady=(12, 4))
+            ranked = sorted(report.risk_contributions.items(), key=lambda x: -x[1])
+            for i, (ticker, pct) in enumerate(ranked):
+                row = ctk.CTkFrame(self._metrics_frame, fg_color=_BG1, corner_radius=4)
+                row.pack(fill="x", padx=4, pady=2)
+                # Top contributor highlighted red (most concentrated risk).
+                val_color = _RED if i == 0 and len(ranked) > 1 else _T1
+                ctk.CTkLabel(row, text=ticker, font=_FONT_N, text_color=_T2, width=180, anchor="w").pack(side="left", padx=8, pady=4)
+                ctk.CTkLabel(row, text=f"{pct:.1f}%", font=_FONT_B, text_color=val_color, anchor="w").pack(side="left", padx=8)
 
     def _render_correlation(self, report: RiskReport) -> None:
         for w in self._corr_frame.winfo_children():
@@ -400,6 +561,143 @@ class PortfolioRiskTab(ctk.CTkFrame):
         canvas.draw()
         canvas.get_tk_widget().pack(fill="both", expand=True)
         plt.close(fig)
+
+    # ── Scenario / What-if Tab ──────────────────────────────────────────────────
+
+    def _build_scenario_tab(self) -> None:
+        ctrl = ctk.CTkFrame(self._tab_scenario, fg_color=_BG1, corner_radius=0)
+        ctrl.pack(fill="x", padx=0, pady=(0, 4))
+
+        # Underlying % slider + live value label
+        ctk.CTkLabel(ctrl, text="Underlying:", font=_FONT_SM, text_color=_T2).pack(
+            side="left", padx=(12, 4), pady=8)
+        self._scn_underlying = ctk.CTkSlider(
+            ctrl, from_=-20, to=20, number_of_steps=80, width=180,
+            command=self._on_scenario_slider, button_color=_T1, progress_color=_T2,
+        )
+        self._scn_underlying.set(0)
+        self._scn_underlying.pack(side="left", padx=(0, 4), pady=8)
+        self._scn_underlying_lbl = ctk.CTkLabel(
+            ctrl, text="0.0%", font=_FONT_B, text_color=_T1, width=48)
+        self._scn_underlying_lbl.pack(side="left", padx=(0, 12), pady=8)
+
+        self._scn_iv   = self._scenario_entry(ctrl, "IV pts:")
+        self._scn_rate = self._scenario_entry(ctrl, "Rate bps:")
+        self._scn_days = self._scenario_entry(ctrl, "Days fwd:")
+
+        ctk.CTkButton(
+            ctrl, text="Run", width=64, command=self._on_scenario_run,
+            fg_color=_T1, hover_color=_T2, text_color="#ffffff",
+            font=_FONT_B, corner_radius=5,
+        ).pack(side="left", padx=(8, 12), pady=8)
+
+        # Preset buttons
+        presets = ctk.CTkFrame(self._tab_scenario, fg_color="transparent")
+        presets.pack(fill="x", padx=12, pady=(0, 4))
+        ctk.CTkLabel(presets, text="Presets:", font=_FONT_SM, text_color=_T3).pack(
+            side="left", padx=(0, 6))
+        for text, kw in [
+            ("−5% / +1d",      {"underlying": -5.0, "days": 1}),
+            ("2008-style −20%", {"underlying": -20.0}),
+            ("Vol spike +10pts", {"iv": 10.0}),
+        ]:
+            ctk.CTkButton(
+                presets, text=text, height=22,
+                fg_color=_BG3, hover_color="#cccccc", text_color=_T2,
+                font=_FONT_SM, corner_radius=4,
+                command=lambda k=kw: self._on_scenario_preset(**k),
+            ).pack(side="left", padx=4)
+
+        self._scenario_scroll = ctk.CTkScrollableFrame(self._tab_scenario, fg_color=_BG2)
+        self._scenario_scroll.pack(fill="both", expand=True, padx=4, pady=4)
+        ctk.CTkLabel(
+            self._scenario_scroll,
+            text="Refresh the portfolio, then set a shock and press Run.",
+            font=_FONT_N, text_color=_T3,
+        ).pack(padx=8, pady=8)
+
+    def _scenario_entry(self, parent: ctk.CTkBaseClass, label: str) -> ctk.CTkEntry:
+        ctk.CTkLabel(parent, text=label, font=_FONT_SM, text_color=_T2).pack(
+            side="left", padx=(0, 4), pady=8)
+        entry = ctk.CTkEntry(
+            parent, width=56, fg_color=_BG1, border_color=_BG3, text_color=_T1,
+            font=_FONT_N, corner_radius=4,
+        )
+        entry.insert(0, "0")
+        entry.pack(side="left", padx=(0, 10), pady=8)
+        return entry
+
+    def _on_scenario_slider(self, value: float) -> None:
+        self._scn_underlying_lbl.configure(text=f"{value:.1f}%")
+
+    def _on_scenario_preset(
+        self, underlying: float = 0.0, iv: float = 0.0, rate: float = 0.0, days: int = 0
+    ) -> None:
+        self._scn_underlying.set(underlying)
+        self._on_scenario_slider(underlying)
+        for entry, val in ((self._scn_iv, iv), (self._scn_rate, rate), (self._scn_days, days)):
+            entry.delete(0, "end")
+            entry.insert(0, str(val))
+        self._on_scenario_run()
+
+    def _on_scenario_run(self) -> None:
+        for w in self._scenario_scroll.winfo_children():
+            w.destroy()
+
+        if self._report is None or self._last_cache is None:
+            ctk.CTkLabel(
+                self._scenario_scroll, text="Press Refresh first to load a portfolio.",
+                font=_FONT_N, text_color=_T3,
+            ).pack(padx=8, pady=8)
+            return
+
+        def _num(entry: ctk.CTkEntry) -> float:
+            try:
+                return float(entry.get().strip() or 0)
+            except ValueError:
+                return 0.0
+
+        result = self._scenario_engine.shock(
+            self._report,
+            self._last_market_data,
+            self._last_cache.risk_free_rate,
+            underlying_pct=self._scn_underlying.get() / 100.0,
+            iv_pts=_num(self._scn_iv),
+            rate_bps=_num(self._scn_rate),
+            days_forward=int(_num(self._scn_days)),
+        )
+        self._render_scenario(result)
+
+    def _render_scenario(self, result: ScenarioResult) -> None:
+        chg_color = _GRN if result.pnl_change >= 0 else _RED
+
+        summary = ctk.CTkFrame(self._scenario_scroll, fg_color=_BG3, corner_radius=6)
+        summary.pack(fill="x", padx=4, pady=(4, 8))
+        rows = [
+            ("Current P&L",  f"${result.current_total_pnl:+,.0f}", _T1),
+            ("Shocked P&L",  f"${result.shocked_total_pnl:+,.0f}", _T1),
+            ("Δ P&L",        f"${result.pnl_change:+,.0f}  ({result.shocked_pnl_pct:+.1f}% of MV)", chg_color),
+            ("Shocked Net Δ", f"{result.net_delta:.2f}", _T1),
+            ("Shocked Θ/day", f"${result.total_theta:,.2f}", _T1),
+            ("Shocked Vega",  f"${result.net_vega:,.2f}", _T1),
+            ("Shocked Gamma", f"{result.net_gamma:.4f}", _T1),
+        ]
+        for label, val, color in rows:
+            r = ctk.CTkFrame(summary, fg_color="transparent")
+            r.pack(fill="x", padx=8, pady=2)
+            ctk.CTkLabel(r, text=label, font=_FONT_B, text_color=_T2, width=130, anchor="w").pack(side="left")
+            ctk.CTkLabel(r, text=val, font=_FONT_B, text_color=color, anchor="w").pack(side="left", padx=8)
+
+        self._render_header(self._scenario_scroll, ["Position", "Current P&L", "Shocked P&L", "Δ"])
+        for prow in result.rows:
+            ch_color = _GRN if prow.pnl_change >= 0 else _RED
+            values = [
+                prow.label,
+                f"${prow.current_pnl:+,.0f}",
+                f"${prow.shocked_pnl:+,.0f}",
+                f"${prow.pnl_change:+,.0f}",
+            ]
+            self._render_data_row(self._scenario_scroll, values, [_T1, _T1, _T1, ch_color])
 
     # ── History Tab ───────────────────────────────────────────────────────────
 
@@ -542,7 +840,7 @@ class PortfolioRiskTab(ctk.CTkFrame):
         ax.plot(var.index, var, color="#e67e22", linewidth=1.4,
                 label=f"VaR 95% ({window}d)", zorder=2)
         ax.set_ylabel("VaR (%/day)", fontsize=9, color=_T2)
-        ax.set_title("Rolling VaR 95%", fontsize=10, loc="left", color=_T1, pad=4)
+        ax.set_title("Rolling VaR 95% (1-day, %)", fontsize=10, loc="left", color=_T1, pad=4)
         ax.legend(fontsize=8, loc="upper left", framealpha=0.6)
 
         # ── 5. Rolling Beta ────────────────────────────────────────────────────
@@ -593,10 +891,19 @@ class PortfolioRiskTab(ctk.CTkFrame):
         nd = report.portfolio_greeks.net_delta if report.portfolio_greeks else 0.0
         th = report.portfolio_greeks.total_theta if report.portfolio_greeks else 0.0
 
+        # Greek limit breaches (§2.6): only Δ and Θ have top-bar labels to flag.
+        nd_breach, th_breach = _greek_limit_breaches(self._risk_limits, nd, th)
+
         self._lbl_total_val.configure(text=f"Total: ${mv:,.0f}")
         self._lbl_pnl.configure(text=f"P&L: ${pnl:+,.0f}", text_color=pnl_color)
-        self._lbl_delta.configure(text=f"ΔNet: {nd:.2f}")
-        self._lbl_theta.configure(text=f"Θ/day: ${th:.2f}")
+        self._lbl_delta.configure(
+            text=f"ΔNet: {nd:.2f}" + (" ⚠ limit" if nd_breach else ""),
+            text_color=_RED if nd_breach else _T1,
+        )
+        self._lbl_theta.configure(
+            text=f"Θ/day: ${th:.2f}" + (" ⚠ limit" if th_breach else ""),
+            text_color=_RED if th_breach else _T1,
+        )
         self._lbl_updated.configure(
             text=f"Last updated: {datetime.now().strftime('%H:%M:%S')}"
         )
@@ -622,9 +929,18 @@ class PortfolioRiskTab(ctk.CTkFrame):
     def _fetch_and_render(self) -> None:
         try:
             portfolio, market_data = self._connector.get_portfolio()
-            report         = self._risk_engine.calculate(portfolio, market_data)
-            history_report = self._history_engine.compute(portfolio, report.total_market_value)
-            self.after(0, self._apply_report, report, history_report, portfolio, market_data)
+            # Single network step: one shared download for both engines (§1.3).
+            cache          = self._risk_engine.fetch(portfolio)
+            report         = self._risk_engine.compute(portfolio, market_data, cache)
+            history_report = self._history_engine.compute(
+                portfolio, report.total_market_value, market_data, history=cache
+            )
+            underlyings = list(dict.fromkeys(o.ticker for o in report.option_rows))
+            iv_report = self._vol_engine.compute(underlyings, market_data, cache)
+            self.after(
+                0, self._apply_report,
+                report, history_report, portfolio, market_data, cache, iv_report,
+            )
         except (ConnectionError, PermissionError) as exc:
             self.after(0, self._show_error, str(exc))
         except Exception as exc:
@@ -639,17 +955,23 @@ class PortfolioRiskTab(ctk.CTkFrame):
         history_report: Optional[RiskHistoryReport] = None,
         portfolio: Optional[Portfolio] = None,
         market_data: Optional[dict] = None,
+        cache: Optional[MarketHistoryCache] = None,
+        iv_report: Optional[IVReport] = None,
     ) -> None:
         self._report         = report
+        self._full_report    = report
         self._history_report = history_report
+        self._iv_report      = iv_report
         if portfolio is not None:
             self._last_portfolio   = portfolio
             self._last_market_data = market_data or {}
+            self._last_cache       = cache
             # Reset selection — all positions selected on fresh Refresh
             self._pos_vars.clear()
         self._update_summary(report)
         self._render_positions(report)
         self._render_risk_panels(report)
+        self._render_volatility()
         # Render history with current selector values
         period = self._hist_period_btn.get()
         window = int(self._hist_window_btn.get().replace("d", ""))
@@ -666,7 +988,7 @@ class PortfolioRiskTab(ctk.CTkFrame):
     # ── Position Selection ────────────────────────────────────────────────────
 
     def _on_position_toggle(self) -> None:
-        if self._last_portfolio is None:
+        if self._last_portfolio is None or self._last_cache is None:
             return
         selected_keys = {k for k, var in self._pos_vars.items() if var.get()}
         filtered_positions = [
@@ -678,7 +1000,11 @@ class PortfolioRiskTab(ctk.CTkFrame):
         filtered_portfolio = self._last_portfolio.model_copy(
             update={"positions": filtered_positions}
         )
-        report = self._risk_engine.calculate(filtered_portfolio, self._last_market_data)
+        # Pure recompute against the cached returns/sectors — no network I/O,
+        # so this is safe inline on the UI thread (§1.3 / §6.2).
+        report = self._risk_engine.compute(
+            filtered_portfolio, self._last_market_data, self._last_cache
+        )
         self._report = report
         self._update_summary(report)
         self._render_risk_panels(report)
@@ -765,9 +1091,14 @@ class PortfolioRiskTab(ctk.CTkFrame):
         if metrics is None:
             return
 
-        self._draw_vol_figure(metrics)
+        self._draw_vol_figure(metrics, self._vol_period_btn.get())
 
-    def _draw_vol_figure(self, m) -> None:
+    def _slice_period(self, series: pd.Series, period: str) -> pd.Series:
+        days = {"1M": 30, "3M": 90, "6M": 180, "1Y": 365}.get(period, 365)
+        cutoff = pd.Timestamp.today(tz=None) - pd.Timedelta(days=days)
+        return series[series.index >= cutoff]
+
+    def _draw_vol_figure(self, m, period: str = "1Y") -> None:
         has_snapshots = not m.snapshots.empty and "current_iv" in m.snapshots.columns
 
         n_rows = 3 if has_snapshots else 2
@@ -786,8 +1117,9 @@ class PortfolioRiskTab(ctk.CTkFrame):
         ax1 = axes[0]
         ax1_r = ax1.twinx()   # right axis for HV %
 
-        if not m.price.empty:
-            ax1.plot(m.price.index, m.price.values, color=_T1, linewidth=1.4,
+        price = self._slice_period(m.price, period)
+        if not price.empty:
+            ax1.plot(price.index, price.values, color=_T1, linewidth=1.4,
                      label=m.ticker, zorder=4)
             ax1.set_ylabel("Price ($)", fontsize=9, color=_T1)
             ax1.tick_params(axis="y", labelsize=8, colors=_T1)
@@ -795,6 +1127,7 @@ class PortfolioRiskTab(ctk.CTkFrame):
         for w in HV_WINDOWS:
             series = m.hv_series.get(w)
             if series is not None and not series.empty:
+                series = self._slice_period(series, period)
                 ax1_r.plot(series.index, series.values,
                            color=HV_COLORS[w], linewidth=1.1,
                            linestyle="--", alpha=0.85, label=f"HV{w}", zorder=3)
@@ -1008,9 +1341,6 @@ class _TradeEntryToplevel(ctk.CTkToplevel):
 
         # Parse and validate numeric fields
         try:
-            shares_or_contracts_raw = (
-                self._e_shares.get() if actual_type in ("stock", "etf") else self._e_contracts.get()
-            )
             if actual_type in ("stock", "etf"):
                 shares = float(self._e_shares.get())
                 avg_cost = float(self._e_price.get())

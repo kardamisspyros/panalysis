@@ -12,6 +12,8 @@ def _parse_date(v: Any) -> date:
     if isinstance(v, datetime):
         return v.date()
     if isinstance(v, str):
+        if not v.strip():
+            return date.today()
         for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%m/%d/%Y"):
             try:
                 return datetime.strptime(v, fmt).date()

@@ -10,3 +10,4 @@ customtkinter
 matplotlib
 scikit-learn
 joblib
+vollib==1.0.11

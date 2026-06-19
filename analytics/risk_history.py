@@ -3,13 +3,18 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import date, timedelta
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
 import yfinance as yf
 
 from analytics.portfolio_schema import Portfolio, StockPosition
+from analytics.risk_engine import (
+    MarketHistoryCache,
+    market_value_weights,
+    weighted_portfolio_returns,
+)
 
 logger = logging.getLogger("QuantBot.RiskHistory")
 
@@ -29,7 +34,7 @@ class RiskHistoryReport:
     spy_returns:  pd.Series       # daily SPY returns, aligned
     total_market_value: float
 
-    def slice_and_compute(self, period: str, window: int) -> Optional[dict]:
+    def slice_and_compute(self, period: str, window: int) -> Optional[dict[str, pd.Series]]:
         """Return a dict of named pd.Series for the requested period/window.
 
         Returns None when there is not enough data (period too short vs window).
@@ -90,29 +95,70 @@ class RiskHistoryEngine:
         self,
         portfolio: Portfolio,
         total_market_value: float,
+        market_data: dict[str, Any],
+        history: Optional[MarketHistoryCache] = None,
     ) -> Optional[RiskHistoryReport]:
-        """Download ~1Y of price history and build the RiskHistoryReport.
+        """Build the RiskHistoryReport from market-value-weighted returns.
 
-        Always fetches 1Y so the cached report can satisfy any period selector
-        (1M / 3M / 6M / 1Y) without another network call.
+        When ``history`` (a pre-fetched :class:`MarketHistoryCache`) is supplied,
+        the returns are reused with **zero** network I/O — this is the Refresh
+        path, which shares the single download performed by ``RiskEngine.fetch``
+        (plan §1.3 / §6.4). When ``history`` is ``None`` it falls back to its own
+        download. Weighting matches ``RiskEngine`` exactly (market-value weights,
+        plan §3.7) so the Metrics and History tabs agree.
         """
         stock_positions = [p for p in portfolio.positions if isinstance(p, StockPosition)]
         if not stock_positions:
             return None
 
+        returns: dict[str, pd.Series]
+        if history is not None:
+            returns = history.returns
+        else:
+            downloaded = self._download_returns(stock_positions)
+            if downloaded is None:
+                return None
+            returns = downloaded
+
+        spy_returns = returns.get(_SPY)
+        if spy_returns is None or spy_returns.empty:
+            logger.warning("RiskHistoryEngine: SPY data missing.")
+            return None
+
+        weights = market_value_weights(stock_positions, market_data)
+        port_returns = weighted_portfolio_returns(returns, weights).dropna()
+        if port_returns.empty:
+            logger.warning("RiskHistoryEngine: no weighted returns — aborting.")
+            return None
+
+        # Align to common trading days
+        idx = port_returns.index.intersection(spy_returns.index)
+        if len(idx) < 15:
+            logger.warning("RiskHistoryEngine: fewer than 15 aligned days — aborting.")
+            return None
+
+        return RiskHistoryReport(
+            port_returns=port_returns.loc[idx],
+            spy_returns =spy_returns .loc[idx],
+            total_market_value=total_market_value,
+        )
+
+    def _download_returns(
+        self,
+        stock_positions: list[StockPosition],
+    ) -> Optional[dict[str, pd.Series]]:
+        """Fallback network path: download ~1Y closes → per-ticker returns.
+
+        Only used when ``compute`` is called without a shared cache. ``Close``
+        is dropped of all-NaN rows before differencing. (``show_errors`` is not
+        passed — it was removed from recent yfinance and would raise, §6.9.)
+        """
         today = date.today()
         start = (today - timedelta(days=380)).strftime("%Y-%m-%d")   # 1Y + small buffer
-
         tickers = list({p.ticker for p in stock_positions}) + [_SPY]
 
         try:
-            raw = yf.download(
-                tickers,
-                start=start,
-                auto_adjust=True,
-                progress=False,
-                show_errors=False,
-            )
+            raw = yf.download(tickers, start=start, auto_adjust=True, progress=False)
         except Exception as exc:
             logger.warning("RiskHistoryEngine: download failed: %s", exc)
             return None
@@ -131,33 +177,4 @@ class RiskHistoryEngine:
 
         close = close.dropna(how="all")
         returns = close.pct_change().dropna(how="all")
-
-        spy_col = _SPY if _SPY in returns.columns else None
-        if spy_col is None:
-            logger.warning("RiskHistoryEngine: SPY data missing.")
-            return None
-
-        spy_returns  = returns[spy_col].dropna()
-        total_cost   = sum(p.shares * p.avg_cost for p in stock_positions) or 1.0
-
-        port_returns = pd.Series(0.0, index=returns.index)
-        for pos in stock_positions:
-            if pos.ticker not in returns.columns:
-                logger.warning("RiskHistoryEngine: no history for %s — skipped.", pos.ticker)
-                continue
-            weight = (pos.shares * pos.avg_cost) / total_cost
-            port_returns += returns[pos.ticker].fillna(0.0) * weight
-
-        port_returns = port_returns.dropna()
-
-        # Align to common trading days
-        idx = port_returns.index.intersection(spy_returns.index)
-        if len(idx) < 15:
-            logger.warning("RiskHistoryEngine: fewer than 15 aligned days — aborting.")
-            return None
-
-        return RiskHistoryReport(
-            port_returns=port_returns.loc[idx],
-            spy_returns =spy_returns .loc[idx],
-            total_market_value=total_market_value,
-        )
+        return {t: returns[t].dropna() for t in returns.columns}

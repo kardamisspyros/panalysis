@@ -3,9 +3,10 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import date
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import yfinance as yf
+from vollib.black_scholes import black_scholes
 from vollib.black_scholes.greeks import analytical
 
 from analytics.portfolio_schema import OptionPosition
@@ -13,6 +14,28 @@ from analytics.portfolio_schema import OptionPosition
 logger = logging.getLogger("QuantBot.GreeksEngine")
 
 _RISK_FREE_TICKER = "^IRX"
+
+
+def black_scholes_price(flag: str, S: float, K: float, t: float, r: float, sigma: float) -> float:
+    """Theoretical Black-Scholes option price (per share). Shared by the Greeks
+    path and the scenario repricer so both speak the same BS dialect."""
+    return float(black_scholes(flag, S, K, t, r, sigma))
+
+
+def position_greeks(
+    flag: str, S: float, K: float, t: float, r: float, sigma: float, contracts: int
+) -> tuple[float, float, float, float]:
+    """Per-position Greeks following the project's scaling convention:
+    delta/gamma are per-share (unscaled); theta/vega are position-dollar scaled
+    (× contracts·100, vega further ×0.01 for a 1-pt IV move). Returned tuple maps
+    directly onto ``OptionGreeks(delta, gamma, theta, vega)``.
+    """
+    d = float(analytical.delta(flag, S, K, t, r, sigma))
+    g = float(analytical.gamma(flag, S, K, t, r, sigma))
+    th = float(analytical.theta(flag, S, K, t, r, sigma))
+    ve = float(analytical.vega(flag, S, K, t, r, sigma))
+    mult = contracts * 100
+    return d, g, th * mult, ve * mult * 0.01
 
 
 def _fetch_risk_free_rate() -> float:
@@ -37,6 +60,7 @@ class OptionGreeks:
     theta: float
     vega: float
     iv: float
+    contracts: int
 
 
 @dataclass
@@ -53,7 +77,7 @@ class GreeksEngine:
     def calculate(
         self,
         options: List[OptionPosition],
-        market_data: dict,
+        market_data: dict[str, Any],
         risk_free_rate: Optional[float] = None,
     ) -> PortfolioGreeks:
         r = risk_free_rate if risk_free_rate is not None else _fetch_risk_free_rate()
@@ -89,13 +113,11 @@ class GreeksEngine:
                 continue
 
             flag = "c" if pos.option_type == "call" else "p"
-            multiplier = pos.contracts * 100
 
             try:
-                d = analytical.delta(flag, underlying_price, pos.strike, t, r, iv)
-                g = analytical.gamma(flag, underlying_price, pos.strike, t, r, iv)
-                th = analytical.theta(flag, underlying_price, pos.strike, t, r, iv)
-                ve = analytical.vega(flag, underlying_price, pos.strike, t, r, iv)
+                d, g, th, ve = position_greeks(
+                    flag, underlying_price, pos.strike, t, r, iv, pos.contracts
+                )
             except Exception as exc:
                 logger.warning("Greeks calculation error for %s: %s", pos.ticker, exc)
                 continue
@@ -108,17 +130,21 @@ class GreeksEngine:
                     option_type=pos.option_type,
                     delta=d,
                     gamma=g,
-                    theta=th * multiplier,
-                    vega=ve * multiplier * 0.01,
+                    theta=th,
+                    vega=ve,
                     iv=iv,
+                    contracts=pos.contracts,
                 )
             )
 
-        net_delta = sum(
-            og.delta * options[i].contracts * 100
-            for i, og in enumerate(results)
-        )
-        net_gamma = sum(og.gamma for og in results)
+        # Aggregation convention: delta/gamma are stored per-share on each
+        # OptionGreeks, so they are scaled here by contracts·100 to become
+        # position-share-equivalent. theta/vega are already position-dollar
+        # scaled at construction (× contracts·100), so they sum directly.
+        # All four aggregates iterate `results` (the filtered list) so a skipped
+        # option can never desync a contract count against another position.
+        net_delta = sum(og.delta * og.contracts * 100 for og in results)
+        net_gamma = sum(og.gamma * og.contracts * 100 for og in results)
         total_theta = sum(og.theta for og in results)
         net_vega = sum(og.vega for og in results)
 

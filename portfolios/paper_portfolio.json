@@ -46,6 +46,14 @@
       "avg_cost": 36.29,
       "entry_date": "2026-03-30",
       "currency": "USD"
+    },
+    {
+      "ticker": "SMCI",
+      "position_type": "stock",
+      "shares": 18.0,
+      "avg_cost": 30.5,
+      "entry_date": "",
+      "currency": "USD"
     }
   ]
 }

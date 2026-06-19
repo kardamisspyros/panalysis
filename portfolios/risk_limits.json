@@ -1,0 +1,7 @@
+{
+  "_comment": "Optional Greek risk caps. null = no limit. Hand-edit in v1. Breaches color the top-bar label red with a ⚠ limit suffix. theta is typically negative for long options, so min_total_theta is a floor.",
+  "max_abs_net_delta": null,
+  "max_abs_net_vega": null,
+  "max_abs_net_gamma": null,
+  "min_total_theta": null
+}
