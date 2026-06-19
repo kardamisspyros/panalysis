@@ -1,8 +1,8 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import logging
 import threading
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 import customtkinter as ctk
@@ -11,6 +11,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
+from analytics.portfolio_schema import Portfolio, _parse_date
 from analytics.risk_engine import RiskEngine, RiskReport
 from analytics.risk_history import RiskHistoryEngine, RiskHistoryReport
 from connectors.base_connector import BaseConnector
@@ -35,8 +36,8 @@ _FONT_B  = ("Arial", 11, "bold")
 _FONT_N  = ("Arial", 11)
 _FONT_SM = ("Arial", 10)
 
-_STOCK_COLS  = ["Ticker", "Type", "Shares", "Avg Cost", "Price", "P&L $", "P&L %", "Weight", "Beta"]
-_OPTION_COLS = ["Ticker", "Type", "Strike", "Expiry", "Contracts", "Avg Prem", "Curr Prem", "P&L $", "Delta", "Theta", "Vega", "IV"]
+_STOCK_COLS  = ["", "Ticker", "Type", "Shares", "Avg Cost", "Price", "P&L $", "P&L %", "Weight", "Beta"]
+_OPTION_COLS = ["", "Ticker", "Type", "Strike", "Expiry", "Contracts", "Avg Prem", "Curr Prem", "P&L $", "Delta", "Theta", "Vega", "IV"]
 
 
 
@@ -52,6 +53,11 @@ class PortfolioRiskTab(ctk.CTkFrame):
         self._report:         Optional[RiskReport]        = None
         self._history_report: Optional[RiskHistoryReport] = None
         self._loading = False
+
+        # Position selection state — populated on each Refresh
+        self._last_portfolio:   Optional[Portfolio] = None
+        self._last_market_data: dict = {}
+        self._pos_vars: dict[str, ctk.BooleanVar] = {}
 
         self._build_top_bar()
         self._build_positions_table()
@@ -120,9 +126,26 @@ class PortfolioRiskTab(ctk.CTkFrame):
         frame = ctk.CTkFrame(self, fg_color=_BG1, corner_radius=6)
         frame.pack(fill="x", padx=8, pady=(0, 4))
 
+        title_bar = ctk.CTkFrame(frame, fg_color="transparent")
+        title_bar.pack(fill="x", padx=12, pady=(8, 2))
+
         ctk.CTkLabel(
-            frame, text="Positions", font=_FONT_H, text_color=_T1
-        ).pack(anchor="w", padx=12, pady=(8, 4))
+            title_bar, text="Positions", font=_FONT_H, text_color=_T1
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            title_bar, text="Deselect All", width=90, height=22,
+            fg_color=_BG3, hover_color="#cccccc", text_color=_T2, font=_FONT_SM,
+            corner_radius=4, command=self._on_deselect_all,
+        ).pack(side="right", padx=(4, 0))
+        ctk.CTkButton(
+            title_bar, text="Select All", width=80, height=22,
+            fg_color=_BG3, hover_color="#cccccc", text_color=_T2, font=_FONT_SM,
+            corner_radius=4, command=self._on_select_all,
+        ).pack(side="right", padx=(4, 0))
+        ctk.CTkLabel(
+            title_bar, text="Metrics filter:", font=_FONT_SM, text_color=_T3
+        ).pack(side="right", padx=(0, 4))
 
         self._positions_scroll = ctk.CTkScrollableFrame(
             frame, fg_color=_BG2, height=200
@@ -130,13 +153,9 @@ class PortfolioRiskTab(ctk.CTkFrame):
         self._positions_scroll.configure(fg_color=_BG2)
         self._positions_scroll.pack(fill="x", padx=8, pady=(0, 8))
 
-        self._pos_header_row: list[ctk.CTkLabel] = []
-        self._pos_data_rows: list[list[ctk.CTkLabel]] = []
-
     def _render_positions(self, report: RiskReport) -> None:
         for w in self._positions_scroll.winfo_children():
             w.destroy()
-        self._pos_data_rows.clear()
 
         has_stocks  = bool(report.stock_rows)
         has_options = bool(report.option_rows)
@@ -159,9 +178,10 @@ class PortfolioRiskTab(ctk.CTkFrame):
                     f"{row.beta:.2f}" if row.beta is not None else "—",
                 ]
                 colors = [_T1] * len(values)
+                colors[4] = pnl_color
                 colors[5] = pnl_color
-                colors[6] = pnl_color
-                self._render_data_row(self._positions_scroll, values, colors)
+                pos_key = f"{row.ticker}::{row.position_type}"
+                self._render_pos_row(self._positions_scroll, pos_key, values, colors)
 
         if has_options:
             if has_stocks:
@@ -189,15 +209,53 @@ class PortfolioRiskTab(ctk.CTkFrame):
                 ]
                 colors = [_T1] * len(values)
                 colors[7] = pnl_color
-                self._render_data_row(self._positions_scroll, values, colors)
+                pos_key = f"{row.ticker}::option"
+                self._render_pos_row(self._positions_scroll, pos_key, values, colors)
 
     def _render_header(self, parent: ctk.CTkScrollableFrame, cols: list[str]) -> None:
         hdr = ctk.CTkFrame(parent, fg_color=_BG3, corner_radius=4)
         hdr.pack(fill="x", padx=4, pady=(4, 0))
-        for col in cols:
+        for i, col in enumerate(cols):
+            if i == 0:
+                # Narrow placeholder aligns with the checkbox column
+                ctk.CTkLabel(
+                    hdr, text=col, font=_FONT_SM, text_color=_T2, anchor="w", width=28
+                ).pack(side="left", padx=(4, 0), pady=4)
+            else:
+                ctk.CTkLabel(
+                    hdr, text=col, font=_FONT_SM, text_color=_T2, anchor="w"
+                ).pack(side="left", padx=8, pady=4, expand=True)
+
+    def _render_pos_row(
+        self,
+        parent: ctk.CTkScrollableFrame,
+        pos_key: str,
+        values: list[str],
+        colors: list[str],
+    ) -> None:
+        if pos_key not in self._pos_vars:
+            self._pos_vars[pos_key] = ctk.BooleanVar(value=True)
+
+        row = ctk.CTkFrame(parent, fg_color=_BG1, corner_radius=0)
+        row.pack(fill="x", padx=4, pady=1)
+
+        ctk.CTkCheckBox(
+            row,
+            text="",
+            variable=self._pos_vars[pos_key],
+            command=self._on_position_toggle,
+            width=28,
+            checkbox_width=16,
+            checkbox_height=16,
+            fg_color=_T1,
+            hover_color=_T2,
+            border_color=_BG3,
+        ).pack(side="left", padx=(4, 0), pady=3)
+
+        for val, color in zip(values, colors):
             ctk.CTkLabel(
-                hdr, text=col, font=_FONT_SM, text_color=_T2, anchor="w"
-            ).pack(side="left", padx=8, pady=4, expand=True)
+                row, text=val, font=_FONT_SM, text_color=color, anchor="w"
+            ).pack(side="left", padx=8, pady=3, expand=True)
 
     def _render_data_row(
         self, parent: ctk.CTkScrollableFrame, values: list[str], colors: list[str]
@@ -566,7 +624,7 @@ class PortfolioRiskTab(ctk.CTkFrame):
             portfolio, market_data = self._connector.get_portfolio()
             report         = self._risk_engine.calculate(portfolio, market_data)
             history_report = self._history_engine.compute(portfolio, report.total_market_value)
-            self.after(0, self._apply_report, report, history_report)
+            self.after(0, self._apply_report, report, history_report, portfolio, market_data)
         except (ConnectionError, PermissionError) as exc:
             self.after(0, self._show_error, str(exc))
         except Exception as exc:
@@ -579,9 +637,16 @@ class PortfolioRiskTab(ctk.CTkFrame):
         self,
         report: RiskReport,
         history_report: Optional[RiskHistoryReport] = None,
+        portfolio: Optional[Portfolio] = None,
+        market_data: Optional[dict] = None,
     ) -> None:
         self._report         = report
         self._history_report = history_report
+        if portfolio is not None:
+            self._last_portfolio   = portfolio
+            self._last_market_data = market_data or {}
+            # Reset selection — all positions selected on fresh Refresh
+            self._pos_vars.clear()
         self._update_summary(report)
         self._render_positions(report)
         self._render_risk_panels(report)
@@ -598,8 +663,241 @@ class PortfolioRiskTab(ctk.CTkFrame):
             font=_FONT_N, text_color=_RED,
         ).pack(padx=8, pady=8)
 
+    # ── Position Selection ────────────────────────────────────────────────────
+
+    def _on_position_toggle(self) -> None:
+        if self._last_portfolio is None:
+            return
+        selected_keys = {k for k, var in self._pos_vars.items() if var.get()}
+        filtered_positions = [
+            p for p in self._last_portfolio.positions
+            if f"{p.ticker}::{p.position_type}" in selected_keys
+        ]
+        if not filtered_positions:
+            return
+        filtered_portfolio = self._last_portfolio.model_copy(
+            update={"positions": filtered_positions}
+        )
+        report = self._risk_engine.calculate(filtered_portfolio, self._last_market_data)
+        self._report = report
+        self._update_summary(report)
+        self._render_risk_panels(report)
+
+    def _on_select_all(self) -> None:
+        for var in self._pos_vars.values():
+            var.set(True)
+        self._on_position_toggle()
+
+    def _on_deselect_all(self) -> None:
+        for var in self._pos_vars.values():
+            var.set(False)
+
     # ── Trade Entry Form ──────────────────────────────────────────────────────
 
+
+    # ── Volatility Tab ────────────────────────────────────────────────────────
+
+    def _build_volatility_tab(self) -> None:
+        # Controls bar
+        ctrl = ctk.CTkFrame(self._tab_vol, fg_color=_BG1, corner_radius=0)
+        ctrl.pack(fill="x", padx=0, pady=(0, 4))
+
+        ctk.CTkLabel(ctrl, text="Ticker:", font=_FONT_SM, text_color=_T2).pack(
+            side="left", padx=(12, 4), pady=8)
+        self._vol_ticker_menu = ctk.CTkOptionMenu(
+            ctrl,
+            values=["—"],
+            command=self._on_vol_ticker_change,
+            fg_color=_BG3, button_color=_BG3, button_hover_color="#d5d5d5",
+            text_color=_T1, dropdown_fg_color=_BG1,
+            dropdown_hover_color=_BG3, dropdown_text_color=_T1,
+            font=_FONT_SM, width=100,
+        )
+        self._vol_ticker_menu.pack(side="left", padx=(0, 16), pady=8)
+
+        ctk.CTkLabel(ctrl, text="Period:", font=_FONT_SM, text_color=_T2).pack(
+            side="left", padx=(0, 4), pady=8)
+        self._vol_period_btn = ctk.CTkSegmentedButton(
+            ctrl,
+            values=["1M", "3M", "6M", "1Y"],
+            command=self._on_vol_period_change,
+            fg_color=_BG3, selected_color=_T1, selected_hover_color=_T2,
+            text_color=_T1, font=_FONT_SM, width=180,
+        )
+        self._vol_period_btn.set("1Y")
+        self._vol_period_btn.pack(side="left", pady=8)
+
+        self._vol_canvas_frame = ctk.CTkFrame(self._tab_vol, fg_color=_BG2, corner_radius=0)
+        self._vol_canvas_frame.pack(fill="both", expand=True)
+        ctk.CTkLabel(
+            self._vol_canvas_frame,
+            text="Press Refresh to load volatility analysis.",
+            font=_FONT_N, text_color=_T3,
+        ).pack(expand=True)
+
+    def _on_vol_ticker_change(self, value: str) -> None:
+        self._render_volatility()
+
+    def _on_vol_period_change(self, value: str) -> None:
+        self._render_volatility()
+
+    def _render_volatility(self) -> None:
+        for w in self._vol_canvas_frame.winfo_children():
+            w.destroy()
+
+        if self._iv_report is None or not self._iv_report.metrics:
+            ctk.CTkLabel(
+                self._vol_canvas_frame,
+                text="Press Refresh to load volatility analysis.",
+                font=_FONT_N, text_color=_T3,
+            ).pack(expand=True)
+            return
+
+        # Update ticker menu
+        tickers = self._iv_report.tickers
+        self._vol_ticker_menu.configure(values=tickers)
+        current = self._vol_ticker_menu.get()
+        if current not in tickers:
+            self._vol_ticker_menu.set(tickers[0])
+            current = tickers[0]
+
+        metrics = next((m for m in self._iv_report.metrics if m.ticker == current), None)
+        if metrics is None:
+            return
+
+        self._draw_vol_figure(metrics)
+
+    def _draw_vol_figure(self, m) -> None:
+        has_snapshots = not m.snapshots.empty and "current_iv" in m.snapshots.columns
+
+        n_rows = 3 if has_snapshots else 2
+        height_ratios = [2.5, 1.2, 1.5] if has_snapshots else [2.5, 1.2]
+
+        fig, axes = plt.subplots(
+            n_rows, 1, sharex=False,
+            figsize=(12, 9 if has_snapshots else 6.5),
+            gridspec_kw={"height_ratios": height_ratios, "hspace": 0.35},
+        )
+        if n_rows == 2:
+            axes = list(axes)
+        fig.patch.set_facecolor(_BG2)
+
+        # ── Panel 1: Price + HV Cone ───────────────────────────────────────────
+        ax1 = axes[0]
+        ax1_r = ax1.twinx()   # right axis for HV %
+
+        if not m.price.empty:
+            ax1.plot(m.price.index, m.price.values, color=_T1, linewidth=1.4,
+                     label=m.ticker, zorder=4)
+            ax1.set_ylabel("Price ($)", fontsize=9, color=_T1)
+            ax1.tick_params(axis="y", labelsize=8, colors=_T1)
+
+        for w in HV_WINDOWS:
+            series = m.hv_series.get(w)
+            if series is not None and not series.empty:
+                ax1_r.plot(series.index, series.values,
+                           color=HV_COLORS[w], linewidth=1.1,
+                           linestyle="--", alpha=0.85, label=f"HV{w}", zorder=3)
+
+        if m.current_iv is not None:
+            ax1_r.axhline(m.current_iv, color="#e67e22", linewidth=1.4,
+                          linestyle=":", label=f"IV {m.current_iv:.1f}%", zorder=5)
+
+        ax1_r.set_ylabel("Volatility (%)", fontsize=9, color=_T2)
+        ax1_r.tick_params(axis="y", labelsize=8, colors=_T2)
+
+        # Combined legend
+        h1, l1 = ax1.get_legend_handles_labels()
+        h2, l2 = ax1_r.get_legend_handles_labels()
+        ax1.legend(h1 + h2, l1 + l2, fontsize=8, loc="upper left", framealpha=0.6)
+        ax1.set_title(f"{m.ticker} — Price & HV Cone (9 / 21 / 42 / 89 / 200)",
+                      fontsize=10, loc="left", color=_T1, pad=4)
+
+        ax1.xaxis.set_major_formatter(mdates.DateFormatter("%b '%y"))
+        ax1.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=8))
+        fig.autofmt_xdate(rotation=20, ha="right")
+
+        # ── Panel 2: HV Rank / Percentile gauge ───────────────────────────────
+        ax2 = axes[1]
+        ax2.set_xlim(0, 100)
+        ax2.set_ylim(0, 1)
+        ax2.set_yticks([])
+        ax2.set_xlabel("HV Rank / Percentile (based on HV21, last 1Y)", fontsize=9, color=_T2)
+
+        # Background zones
+        ax2.axvspan(0,              IV_RANK_LOW,  facecolor=_GRN,      alpha=0.12)
+        ax2.axvspan(IV_RANK_LOW,    IV_RANK_HIGH, facecolor="#e67e22",  alpha=0.10)
+        ax2.axvspan(IV_RANK_HIGH,   100,           facecolor=_RED,      alpha=0.12)
+
+        # Zone labels
+        ax2.text(IV_RANK_LOW / 2,       0.5, f"Low Vol\n0–{IV_RANK_LOW}%",
+                 ha="center", va="center", fontsize=8, color=_GRN, fontweight="bold")
+        ax2.text((IV_RANK_LOW + IV_RANK_HIGH) / 2, 0.5, f"Neutral\n{IV_RANK_LOW}–{IV_RANK_HIGH}%",
+                 ha="center", va="center", fontsize=8, color="#e67e22", fontweight="bold")
+        ax2.text((IV_RANK_HIGH + 100) / 2,  0.5, f"High Vol\n{IV_RANK_HIGH}–100%",
+                 ha="center", va="center", fontsize=8, color=_RED, fontweight="bold")
+
+        # HV Rank marker
+        if m.hv_rank is not None:
+            rank = min(max(m.hv_rank, 0), 100)
+            ax2.axvline(rank, color="#1565c0", linewidth=2.5, zorder=5)
+            ax2.text(rank, 0.88, f"HV Rank\n{rank:.0f}%",
+                     ha="center", va="top", fontsize=8, color="#1565c0", fontweight="bold")
+
+        # HV Percentile marker
+        if m.hv_percentile is not None:
+            pct = min(max(m.hv_percentile, 0), 100)
+            ax2.axvline(pct, color="#7b1fa2", linewidth=2.0, linestyle="--", zorder=4)
+            ax2.text(pct, 0.12, f"HV %ile\n{pct:.0f}%",
+                     ha="center", va="bottom", fontsize=8, color="#7b1fa2")
+
+        # Current HV values table below gauge
+        hv_text = "  ".join(
+            f"HV{w}: {m.current_hv.get(w):.1f}%" if m.current_hv.get(w) is not None else f"HV{w}: —"
+            for w in HV_WINDOWS
+        )
+        if m.current_iv is not None:
+            hv_text += f"     IV (current): {m.current_iv:.1f}%"
+        ax2.set_title(hv_text, fontsize=8, loc="left", color=_T2, pad=6)
+        ax2.tick_params(axis="x", labelsize=8, colors=_T2)
+
+        # ── Panel 3: IV Snapshots (only if data exists) ────────────────────────
+        if has_snapshots:
+            ax3 = axes[2]
+            snap = m.snapshots
+            iv_col = snap["current_iv"].dropna()
+            if not iv_col.empty:
+                ax3.plot(iv_col.index, iv_col.values, color="#e67e22",
+                         linewidth=1.4, marker="o", markersize=3, label="IV (snapshots)")
+            for w, col_name in [(21, "hv21"), (42, "hv42")]:
+                if col_name in snap.columns:
+                    s = snap[col_name].dropna()
+                    if not s.empty:
+                        ax3.plot(s.index, s.values, color=HV_COLORS[w],
+                                 linewidth=1.0, linestyle="--", label=f"HV{w}", alpha=0.8)
+            ax3.set_ylabel("Vol (%)", fontsize=9, color=_T2)
+            ax3.set_title("IV & HV History (from daily snapshots)", fontsize=10,
+                          loc="left", color=_T1, pad=4)
+            ax3.legend(fontsize=8, loc="upper left", framealpha=0.6)
+            ax3.xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
+            ax3.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=3, maxticks=8))
+            fig.autofmt_xdate(rotation=20, ha="right")
+
+        # Common axis styling
+        for ax in axes:
+            ax.set_facecolor(_BG1)
+            ax.tick_params(labelsize=8, colors=_T2, length=3)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_color(_BG3)
+            ax.spines["left"].set_color(_BG3)
+            ax.spines["bottom"].set_color(_BG3)
+            ax.grid(True, axis="y", color=_BG3, linewidth=0.5, alpha=0.8)
+
+        fig.tight_layout(pad=1.5)
+        canvas = FigureCanvasTkAgg(fig, master=self._vol_canvas_frame)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill="both", expand=True)
+        plt.close(fig)
     def _open_trade_form(self) -> None:
         form = _TradeEntryToplevel(self)
         form.focus()
@@ -631,6 +929,11 @@ class _TradeEntryToplevel(ctk.CTkToplevel):
 
         self._build_stock_fields()
 
+        self._lbl_error = ctk.CTkLabel(
+            self, text="", font=_FONT_SM, text_color=_RED, wraplength=360, anchor="w"
+        )
+        self._lbl_error.pack(fill="x", padx=16, pady=(0, 4))
+
         ctk.CTkButton(
             self,
             text="Add",
@@ -640,9 +943,9 @@ class _TradeEntryToplevel(ctk.CTkToplevel):
             text_color="#ffffff",
             font=_FONT_B,
             corner_radius=5,
-        ).pack(fill="x", padx=16, pady=12)
+        ).pack(fill="x", padx=16, pady=(0, 12))
 
-    def _field(self, label: str) -> ctk.CTkEntry:
+    def _field(self, label: str, default: str = "") -> ctk.CTkEntry:
         ctk.CTkLabel(
             self._fields_frame, text=label, font=_FONT_SM, text_color=_T2, anchor="w"
         ).pack(fill="x", pady=(6, 0))
@@ -652,6 +955,8 @@ class _TradeEntryToplevel(ctk.CTkToplevel):
             font=_FONT_N, corner_radius=4,
         )
         entry.pack(fill="x", pady=(0, 2))
+        if default:
+            entry.insert(0, default)
         return entry
 
     def _clear_fields(self) -> None:
@@ -662,7 +967,7 @@ class _TradeEntryToplevel(ctk.CTkToplevel):
         self._e_ticker = self._field("Ticker")
         self._e_shares = self._field("Shares")
         self._e_price  = self._field("Avg Cost (price per share)")
-        self._e_date   = self._field("Entry Date (YYYY-MM-DD)")
+        self._e_date   = self._field("Entry Date (YYYY-MM-DD)", default=date.today().isoformat())
         self._e_otype  = None
 
     def _build_option_fields(self) -> None:
@@ -678,7 +983,7 @@ class _TradeEntryToplevel(ctk.CTkToplevel):
         self._e_expiry    = self._field("Expiry (YYYY-MM-DD)")
         self._e_contracts = self._field("Contracts")
         self._e_premium   = self._field("Avg Premium (per share)")
-        self._e_date      = self._field("Entry Date (YYYY-MM-DD)")
+        self._e_date      = self._field("Entry Date (YYYY-MM-DD)", default=date.today().isoformat())
 
     def _on_type_change(self, value: str) -> None:
         self._clear_fields()
@@ -687,40 +992,88 @@ class _TradeEntryToplevel(ctk.CTkToplevel):
         else:
             self._build_stock_fields()
 
-    def _on_submit(self) -> None:
-        pos_type = self._type_var.get().lower()
-        if pos_type == "etf":
-            actual_type = "etf"
-        elif pos_type == "stock":
-            actual_type = "stock"
-        else:
-            actual_type = "option"
+    def _show_form_error(self, msg: str) -> None:
+        self._lbl_error.configure(text=msg)
 
-        try:
-            if actual_type in ("stock", "etf"):
-                data = {
-                    "ticker": self._e_ticker.get().strip().upper(),
-                    "position_type": actual_type,
-                    "shares": float(self._e_shares.get()),
-                    "avg_cost": float(self._e_price.get()),
-                    "entry_date": self._e_date.get().strip(),
-                    "currency": "USD",
-                }
-            else:
-                data = {
-                    "ticker": self._e_ticker.get().strip().upper(),
-                    "position_type": "option",
-                    "option_type": self._e_otype_seg.get(),
-                    "strike": float(self._e_strike.get()),
-                    "expiry": self._e_expiry.get().strip(),
-                    "contracts": int(self._e_contracts.get()),
-                    "avg_cost": float(self._e_premium.get()),
-                    "entry_date": self._e_date.get().strip(),
-                    "currency": "USD",
-                }
-        except ValueError as exc:
-            logger.warning("Invalid form input: %s", exc)
+    def _on_submit(self) -> None:
+        self._lbl_error.configure(text="")
+
+        pos_type = self._type_var.get().lower()
+        actual_type = "option" if pos_type == "option" else pos_type  # stock / etf / option
+
+        ticker = self._e_ticker.get().strip().upper()
+        if not ticker:
+            self._show_form_error("Ticker is required.")
             return
+
+        # Parse and validate numeric fields
+        try:
+            shares_or_contracts_raw = (
+                self._e_shares.get() if actual_type in ("stock", "etf") else self._e_contracts.get()
+            )
+            if actual_type in ("stock", "etf"):
+                shares = float(self._e_shares.get())
+                avg_cost = float(self._e_price.get())
+                if shares <= 0:
+                    self._show_form_error("Shares must be greater than 0.")
+                    return
+                if avg_cost <= 0:
+                    self._show_form_error("Avg Cost must be greater than 0.")
+                    return
+            else:
+                strike = float(self._e_strike.get())
+                contracts = int(self._e_contracts.get())
+                premium = float(self._e_premium.get())
+                if strike <= 0:
+                    self._show_form_error("Strike must be greater than 0.")
+                    return
+                if contracts <= 0:
+                    self._show_form_error("Contracts must be at least 1.")
+                    return
+        except ValueError:
+            self._show_form_error("Invalid number in shares / price / strike / contracts.")
+            return
+
+        # Parse and validate dates — always store as ISO YYYY-MM-DD
+        try:
+            entry_date_iso = _parse_date(self._e_date.get().strip()).isoformat()
+        except ValueError:
+            self._show_form_error(
+                "Invalid Entry Date. Use YYYY-MM-DD (e.g. 2026-06-19)."
+            )
+            return
+
+        if actual_type == "option":
+            try:
+                expiry_iso = _parse_date(self._e_expiry.get().strip()).isoformat()
+            except ValueError:
+                self._show_form_error(
+                    "Invalid Expiry date. Use YYYY-MM-DD (e.g. 2026-12-19)."
+                )
+                return
+
+        # Build payload with clean ISO dates
+        if actual_type in ("stock", "etf"):
+            data = {
+                "ticker": ticker,
+                "position_type": actual_type,
+                "shares": shares,
+                "avg_cost": avg_cost,
+                "entry_date": entry_date_iso,
+                "currency": "USD",
+            }
+        else:
+            data = {
+                "ticker": ticker,
+                "position_type": "option",
+                "option_type": self._e_otype_seg.get(),
+                "strike": strike,
+                "expiry": expiry_iso,
+                "contracts": contracts,
+                "avg_cost": premium,
+                "entry_date": entry_date_iso,
+                "currency": "USD",
+            }
 
         if isinstance(self._parent._connector, YFinanceConnector):
             self._parent._connector.save_position(data)
