@@ -1866,7 +1866,10 @@ class LiveTradingApp:
                                 _pos = pos_by_sym.get(_sym)
                                 if _pos is None:
                                     continue
-                                _mark = run_sync(client.get_mark_price(_sym))
+                                # Reuse the mark price already fetched by
+                                # get_positions() above — avoids a second
+                                # per-symbol yfinance round-trip per refresh.
+                                _mark = _pos.mark_price
                                 if _mark is None:
                                     continue
                                 _hwm = self_inner._trail_sl_hwm.get(_sym)

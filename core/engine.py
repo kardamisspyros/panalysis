@@ -1048,9 +1048,16 @@ class BotEngineMixin:
             ex.shutdown(wait=True)
             candle_cache.close()
 
-        n_classified = counts["BULL"] + counts["BEAR"] + counts["NEUTRAL"]
-        breadth_pct = ((counts["BULL"] - counts["BEAR"]) / n_classified * 100
-                       if n_classified else 0.0)
+        # Breadth is net direction over DECIDED symbols only (bull vs bear),
+        # mirroring classic advance/decline. NEUTRAL symbols (no directional
+        # signal) would otherwise dilute the figure toward zero, since strict
+        # strategies leave most of the universe neutral. Neutral/error counts
+        # are reported separately as participation context, not folded in here.
+        n_decided = counts["BULL"] + counts["BEAR"]
+        breadth_pct = ((counts["BULL"] - counts["BEAR"]) / n_decided * 100
+                       if n_decided else 0.0)
+        # Symbols actually evaluated (excludes work dropped by a cancelled scan).
+        scanned = n_decided + counts["NEUTRAL"] + counts["ERROR"]
 
         per_symbol.sort(key=lambda r: r["mtf"], reverse=True)
         return {
@@ -1059,6 +1066,8 @@ class BotEngineMixin:
             "n_bear":      counts["BEAR"],
             "n_neutral":   counts["NEUTRAL"],
             "n_error":     counts["ERROR"],
+            "n_decided":   n_decided,
+            "scanned":     scanned,
             "total":       total,
             "per_symbol":  per_symbol,
             "strategy":    strategy_name,

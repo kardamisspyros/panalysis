@@ -42,6 +42,9 @@ class PositionInfo:
     tp_price:       Optional[float] = None
     sl_price:       Optional[float] = None
     raw:            dict            = field(default_factory=dict)
+    # Current mark price used to derive unrealised_pnl, exposed so callers
+    # (e.g. trailing-SL) can reuse it instead of issuing a second price fetch.
+    mark_price:     Optional[float] = None
 
 
 @dataclass

@@ -36,6 +36,7 @@ from breadth_analyzer import (
     calc_relative_strength,
     calc_volume_ratio,
     fetch_nyse_breadth,
+    get_index_proxy,
     get_index_universe,
     get_latest_snapshot,
 )
@@ -113,7 +114,7 @@ class BreadthWindow(ctk.CTkToplevel):
 
     def __init__(self, parent: ctk.CTk) -> None:
         super().__init__(parent)
-        self.title("Market Breadth — S&P 500")
+        self.title("Market Breadth")
         self.geometry("1100x700")
         self.resizable(True, True)
         self.minsize(800, 560)
@@ -182,6 +183,7 @@ class BreadthPanel(ctk.CTkFrame):
 
         self._df: Optional[object] = None           # cached DataFrame / result dict
         self._df_kind: str         = ""             # "breadth" | "rs" | "strategy"
+        self._breadth_index: str   = "S&P 500"      # universe of the last breadth load
         self._snapshot: dict      = {}
         self._canvas: Optional[FigureCanvasTkAgg] = None
         self._figure: Optional[Figure]            = None
@@ -238,7 +240,7 @@ class BreadthPanel(ctk.CTkFrame):
         # Title
         ctk.CTkLabel(
             left,
-            text="S&P 500 Market Breadth",
+            text="Market Breadth",
             font=("Arial", 13, "bold"),
             text_color="#111111",
         ).grid(row=0, column=0, columnspan=2, padx=12, pady=(14, 10), sticky="w")
@@ -256,15 +258,34 @@ class BreadthPanel(ctk.CTkFrame):
                                padx=12, pady=(0, 14), sticky="ew")
         self._start_entry.insert(0, self._start_date_default)
 
+        # Index universe selector — applies to the breadth indicators AND the
+        # Strategy-Breadth scan. Hidden for Relative Strength (uses its own pair).
+        self._index_frame = ctk.CTkFrame(left, fg_color="transparent")
+        self._index_frame.grid(row=3, column=0, columnspan=2,
+                               padx=12, pady=(0, 12), sticky="ew")
+        self._index_frame.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(self._index_frame, text="Index Universe", font=("Arial", 10),
+                     text_color="#555555").grid(
+            row=0, column=0, padx=0, pady=(0, 2), sticky="w")
+        _index0 = self._index_default if self._index_default in INDEX_NAMES else INDEX_NAMES[0]
+        self._index_var = ctk.StringVar(value=_index0)
+        self._index_menu = ctk.CTkOptionMenu(
+            self._index_frame, variable=self._index_var, values=list(INDEX_NAMES),
+            fg_color="#ffffff", button_color="#1565c0",
+            button_hover_color="#1976d2", text_color="#111111",
+            dropdown_fg_color="#ffffff", dropdown_text_color="#111111",
+            font=("Arial", 11))
+        self._index_menu.grid(row=1, column=0, padx=0, pady=0, sticky="ew")
+
         # Indicator label
         ctk.CTkLabel(left, text="Indicator", font=("Arial", 10),
                      text_color="#555555").grid(
-            row=3, column=0, padx=12, pady=(0, 4), sticky="w")
+            row=4, column=0, padx=12, pady=(0, 4), sticky="w")
 
         # Radio buttons stacked vertically — one per indicator
         self._indicator_var = ctk.StringVar(value=self._indicator_default)
         radio_frame = ctk.CTkFrame(left, fg_color="#f5f5f5", corner_radius=6)
-        radio_frame.grid(row=4, column=0, columnspan=2,
+        radio_frame.grid(row=5, column=0, columnspan=2,
                          padx=12, pady=(0, 12), sticky="ew")
         for ind in _INDICATORS:
             ctk.CTkRadioButton(
@@ -283,7 +304,7 @@ class BreadthPanel(ctk.CTkFrame):
         self._rs_frame = ctk.CTkFrame(left, fg_color="#f0f4ff",
                                       corner_radius=6, border_width=1,
                                       border_color="#c5cae9")
-        self._rs_frame.grid(row=5, column=0, columnspan=2,
+        self._rs_frame.grid(row=6, column=0, columnspan=2,
                             padx=12, pady=(0, 10), sticky="ew")
 
         ctk.CTkLabel(self._rs_frame, text="Symbol A",
@@ -310,7 +331,7 @@ class BreadthPanel(ctk.CTkFrame):
         self._sb_frame = ctk.CTkFrame(left, fg_color="#f0fff4",
                                       corner_radius=6, border_width=1,
                                       border_color="#b7e4c7")
-        self._sb_frame.grid(row=6, column=0, columnspan=2,
+        self._sb_frame.grid(row=7, column=0, columnspan=2,
                             padx=12, pady=(0, 10), sticky="ew")
         self._sb_frame.grid_columnconfigure(0, weight=1)
 
@@ -329,25 +350,17 @@ class BreadthPanel(ctk.CTkFrame):
             self._sb_frame, variable=self._strat_var, values=_strats, **_sb_dd_kw)
         self._strat_menu.grid(row=1, column=0, padx=8, pady=(0, 4), sticky="ew")
 
-        ctk.CTkLabel(self._sb_frame, text="Index",
-                     font=("Arial", 9), text_color="#555555"
-                     ).grid(row=2, column=0, padx=8, pady=(4, 2), sticky="w")
-        _index0 = self._index_default if self._index_default in INDEX_NAMES else INDEX_NAMES[0]
-        self._index_var = ctk.StringVar(value=_index0)
-        self._index_menu = ctk.CTkOptionMenu(
-            self._sb_frame, variable=self._index_var,
-            values=list(INDEX_NAMES), **_sb_dd_kw)
-        self._index_menu.grid(row=3, column=0, padx=8, pady=(0, 4), sticky="ew")
-
+        # NOTE: the index universe selector lives in the shared controls above
+        # (self._index_var) and is reused here — no duplicate dropdown.
         ctk.CTkLabel(self._sb_frame, text="Timeframe",
                      font=("Arial", 9), text_color="#555555"
-                     ).grid(row=4, column=0, padx=8, pady=(4, 2), sticky="w")
+                     ).grid(row=2, column=0, padx=8, pady=(4, 2), sticky="w")
         _tf0 = self._tf_default if self._tf_default in _SCAN_TIMEFRAMES else _SCAN_TIMEFRAMES[0]
         self._tf_var = ctk.StringVar(value=_tf0)
         self._tf_menu = ctk.CTkOptionMenu(
             self._sb_frame, variable=self._tf_var,
             values=list(_SCAN_TIMEFRAMES), **_sb_dd_kw)
-        self._tf_menu.grid(row=5, column=0, padx=8, pady=(0, 8), sticky="ew")
+        self._tf_menu.grid(row=3, column=0, padx=8, pady=(0, 8), sticky="ew")
 
         # Load button
         self._load_btn = ctk.CTkButton(
@@ -358,14 +371,14 @@ class BreadthPanel(ctk.CTkFrame):
             height=36,
             command=self._on_load,
         )
-        self._load_btn.grid(row=7, column=0, columnspan=2,
+        self._load_btn.grid(row=8, column=0, columnspan=2,
                             padx=12, pady=(0, 10), sticky="ew")
 
         # Progress bar (hidden until loading)
         self._progress = ctk.CTkProgressBar(left, mode="indeterminate",
                                             width=196, height=6,
                                             progress_color="#1565c0")
-        self._progress.grid(row=8, column=0, columnspan=2,
+        self._progress.grid(row=9, column=0, columnspan=2,
                             padx=12, pady=(0, 4), sticky="ew")
         self._progress.grid_remove()
 
@@ -374,7 +387,7 @@ class BreadthPanel(ctk.CTkFrame):
             left, text="", wraplength=190,
             font=("Arial", 9), text_color="#dc3545",
             justify="left")
-        self._error_lbl.grid(row=9, column=0, columnspan=2,
+        self._error_lbl.grid(row=10, column=0, columnspan=2,
                              padx=12, pady=(0, 8), sticky="ew")
         self._error_lbl.grid_remove()
 
@@ -395,7 +408,7 @@ class BreadthPanel(ctk.CTkFrame):
         # Placeholder label shown before first load
         self._placeholder = ctk.CTkLabel(
             self._chart_frame,
-            text="Select a date range and click  ▶  Load Data\n(~30–60 sec — downloads S&P 500 components)",
+            text="Pick an index, date range and click  ▶  Load Data\n(downloads all index components — full NYSE/NASDAQ take several minutes)",
             font=("Arial", 13), text_color="#555555",
         )
         self._placeholder.place(relx=0.5, rely=0.5, anchor="center")
@@ -472,6 +485,11 @@ class BreadthPanel(ctk.CTkFrame):
             self._sb_frame.grid()
         else:
             self._sb_frame.grid_remove()
+        # Index universe applies to breadth + strategy, not Relative Strength.
+        if kind == "rs":
+            self._index_frame.grid_remove()
+        else:
+            self._index_frame.grid()
 
         if self._df is None:
             return
@@ -500,6 +518,9 @@ class BreadthPanel(ctk.CTkFrame):
         ind    = self._indicator_var.get()
         sym_a  = self._sym_a_entry.get().strip().upper()
         sym_b  = self._sym_b_entry.get().strip().upper()
+        index_name = self._index_var.get()
+        # Remember the universe used for this load so the chart can label it.
+        self._breadth_index = index_name
 
         if ind == "Strategy Breadth":
             self._start_strategy_scan()
@@ -516,7 +537,7 @@ class BreadthPanel(ctk.CTkFrame):
                     df = calc_relative_strength(sym_a, sym_b, start, end)
                     self.after(0, self._render, df, {})
                 else:
-                    df = fetch_nyse_breadth(start, end)
+                    df = fetch_nyse_breadth(start, end, index_name)
                     df = calc_mcclellan(df)
                     df = calc_nhnl(df)
                     df = calc_volume_ratio(df)
@@ -663,10 +684,12 @@ class BreadthPanel(ctk.CTkFrame):
         )
         self._apply_chart_theme(fig, [ax_price, ax_ind])
 
-        # Top subplot — broad-market price proxy (SPY)
+        # Top subplot — broad-market price proxy for the chosen universe
+        _idx   = getattr(self, "_breadth_index", "S&P 500")
+        _proxy = get_index_proxy(_idx)
         ax_price.plot(df.index, df["NYA_Close"], color="#aaaaaa",
-                      linewidth=1.2, label="S&P 500 (SPY)")
-        ax_price.set_ylabel("SPY", color=_DARK_TEXT, fontsize=9)
+                      linewidth=1.2, label=f"{_idx} ({_proxy})")
+        ax_price.set_ylabel(_proxy, color=_DARK_TEXT, fontsize=9)
         ax_price.legend(loc="upper left", fontsize=8,
                         facecolor=_DARK_AX, labelcolor=_DARK_TEXT,
                         edgecolor=_DARK_GRID)
@@ -804,6 +827,11 @@ class BreadthPanel(ctk.CTkFrame):
         strat_nm = res.get("strategy", "")
         tf       = res.get("tf", "")
 
+        # Participation context (with fallbacks for older result dicts).
+        n_decided = int(res.get("n_decided", n_bull + n_bear))
+        scanned   = int(res.get("scanned", n_bull + n_bear + n_neut + n_err))
+        total     = int(res.get("total", scanned))
+
         bar_color = _ACCENT_G if pct >= 0 else _ACCENT_R
 
         # Split the chart area: matplotlib gauge/counts on top, an entries table
@@ -836,15 +864,36 @@ class BreadthPanel(ctk.CTkFrame):
         ax_g.set_title(
             f"Strategy Breadth — {strat_nm} · {index_nm} · TF {tf}",
             color=_DARK_TEXT, fontsize=11)
-        ax_g.text(0, 0.62, f"{pct:+.1f}%", ha="center", va="bottom",
-                  color=bar_color, fontsize=26, fontweight="bold",
+        if n_decided:
+            ax_g.text(0, 0.62, f"{pct:+.1f}%", ha="center", va="bottom",
+                      color=bar_color, fontsize=26, fontweight="bold",
+                      transform=ax_g.get_xaxis_transform())
+        else:
+            ax_g.text(0, 0.62, "no signal", ha="center", va="bottom",
+                      color="#8e8e93", fontsize=20, fontweight="bold",
+                      transform=ax_g.get_xaxis_transform())
+
+        # Basis line: breadth is over DECIDED symbols only — state how many that
+        # is, and flag partial/low-coverage scans prominently (red) so the
+        # headline number is never read as if it covered the whole universe.
+        is_partial   = scanned < total
+        err_fraction = (n_err / total) if total else 0.0
+        low_coverage = err_fraction > 0.25 or n_decided == 0
+        basis = f"based on {n_decided} decided of {scanned} scanned"
+        if is_partial:
+            basis = f"⚠ PARTIAL — only {scanned}/{total} scanned · " + basis
+        elif low_coverage:
+            basis = f"⚠ {n_err}/{total} no-data · " + basis
+        ax_g.text(0, 0.16, basis, ha="center", va="bottom",
+                  color=(_ACCENT_R if (is_partial or low_coverage) else "#8e8e93"),
+                  fontsize=9, fontweight="bold" if (is_partial or low_coverage) else "normal",
                   transform=ax_g.get_xaxis_transform())
 
-        # ── Bottom: Bull / Bear counts ────────────────────────────────────────
-        cats   = ["Bull", "Bear"]
-        vals   = [n_bull, n_bear]
-        colors = [_ACCENT_G, _ACCENT_R]
-        bars   = ax_c.bar(cats, vals, color=colors, alpha=0.85, width=0.5)
+        # ── Bottom: Bull / Neutral / Bear counts (neutral shown, not hidden) ───
+        cats   = ["Bull", "Neutral", "Bear"]
+        vals   = [n_bull, n_neut, n_bear]
+        colors = [_ACCENT_G, "#8e8e93", _ACCENT_R]
+        bars   = ax_c.bar(cats, vals, color=colors, alpha=0.85, width=0.55)
         ax_c.set_ylabel("Symbols", color=_DARK_TEXT, fontsize=9)
         top = max(vals) if any(vals) else 1
         ax_c.set_ylim(0, top * 1.18)
@@ -853,9 +902,8 @@ class BreadthPanel(ctk.CTkFrame):
                       str(v), ha="center", va="bottom",
                       color=_DARK_TEXT, fontsize=11, fontweight="bold")
 
-        classified = n_bull + n_bear + n_neut
-        sub = (f"{classified} classified  ·  "
-               f"{n_err} no-data" if n_err else f"{classified} symbols classified")
+        sub = (f"{n_decided} decided ({n_bull}↑ {n_bear}↓)  ·  "
+               f"{n_neut} neutral  ·  {n_err} no-data")
         ax_c.set_title(sub, color="#8e8e93", fontsize=9)
 
         fig.tight_layout(pad=1.4)

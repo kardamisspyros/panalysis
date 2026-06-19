@@ -501,5 +501,20 @@
   "YUM": "Consumer Cyclical",
   "ZBRA": "Technology",
   "ZBH": "Healthcare",
-  "ZTS": "Healthcare"
+  "ZTS": "Healthcare",
+  "ALNY": "Healthcare",
+  "ASML": "Technology",
+  "ARM": "Technology",
+  "CCEP": "Consumer Defensive",
+  "FER": "Industrials",
+  "INSM": "Healthcare",
+  "MRVL": "Technology",
+  "MELI": "Consumer Cyclical",
+  "MSTR": "Technology",
+  "PDD": "Consumer Cyclical",
+  "SHOP": "Technology",
+  "TRI": "Industrials",
+  "ZS": "Technology",
+  "ALWN.AT": "Consumer Cyclical",
+  "KTOS": "Industrials"
 }

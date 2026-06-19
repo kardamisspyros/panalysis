@@ -10,6 +10,7 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from r_analytics_bridge import PortfolioRiskMetrics
 from quant_overlay import QuantConfig
+from ui.tabs.portfolio_risk_tab import PortfolioRiskTab
 
 logger = logging.getLogger("QuantBot.UI")
 
@@ -25,10 +26,10 @@ def _list_strategies() -> list:
     )
 
 _IND_VALUES = ["RSI", "RSI_Bounce", "SMA_Direction", "EMA_Direction", "EMA", "SMA2_Align", "SMA3_Align", "EMA2_Align", "EMA_SMA_Align", "RSR_Rolling", "Trinity_RRS", "MACD", "MACD_Hist", "CCI",
-               "PSAR_Trend", "ADX", "ADX_Surge", "ADX_Drop",
+               "PSAR_Trend", "ADX", "ADX_Surge", "ADX_Drop", "TrendStrength",
                "DI_plus", "DI_minus", "DI_Diff", "DI_Diff_MA",
                "Aroon_Up", "Aroon_Down", "Aroon_Diff",
-               "RSI_SMA", "StochRSI"]
+               "RSI_SMA", "StochRSI", "WilliamsR"]
 _TF_VALUES  = ["1", "5", "15", "30", "60", "240", "D", "W", "M"]
 
 # Default parameter strings shown in the Params entry for each indicator.
@@ -52,6 +53,7 @@ _IND_DEFAULT_PARAMS: dict[str, str] = {
     "ADX":          "14",
     "ADX_Surge":    "14,10,5,16",
     "ADX_Drop":     "14,10,5,40",
+    "TrendStrength":"14",
     "DI_plus":      "14",
     "DI_minus":     "14",
     "DI_Diff":      "14",
@@ -61,6 +63,7 @@ _IND_DEFAULT_PARAMS: dict[str, str] = {
     "Aroon_Diff":   "25",
     "RSI_SMA":      "14,21",
     "StochRSI":     "14,3,80,20",
+    "WilliamsR":    "14",
 }
 
 # ── Palette ────────────────────────────────────────────────────────────────────
@@ -1109,7 +1112,8 @@ class UIBuilderMixin:
                      text_color=_T3).pack()
 
         _MORE = ["🔬 Strategy BT", "📋 Signal History",
-                 "📒 Live Trades", "🔍 Scanner", "📊 Market Breadth"]
+                 "📒 Live Trades", "🔍 Scanner", "📊 Market Breadth",
+                 "💼 Portfolio & Risk"]
         self._more_var = ctk.StringVar(value="More  ▾")
         self._more_menu = ctk.CTkOptionMenu(
             self.sidebar,
@@ -1146,15 +1150,29 @@ class UIBuilderMixin:
         self.tab_scanner      = self.tabview.add("🔍 Scanner")
         self.tab_pnf          = self.tabview.add("📈 P&F Chart")
         self.tab_risk_metrics = self.tabview.add("📉 Risk Metrics")
+        self.tab_portfolio    = self.tabview.add("💼 Portfolio & Risk")
 
+        # Live Dashboard + Strategy Builder are built eagerly: the dashboard
+        # receives continuous async writes from the waterfall worker
+        # (_update_signal_rows / _update_charts) regardless of the active tab,
+        # and Strategy Builder is the default landing tab. The remaining six
+        # tabs are populated only from user actions inside the tab itself, so
+        # their (expensive) widget construction is deferred to first activation
+        # — see _ensure_tab_built / _nav_to. The empty tab frames already exist
+        # from the tabview.add() calls above; only the contents are lazy.
         self._build_dashboard_tab()
         self._build_strategy_builder_tab()
-        self._build_strategy_bt_tab()
-        self._build_history_tab()
-        self._build_live_trades_tab()
-        self._build_scanner_tab()
-        self._build_pnf_tab()
-        self._build_risk_metrics_tab()
+
+        self._lazy_tab_builders = {
+            "🔬 Strategy BT":    self._build_strategy_bt_tab,
+            "📋 Signal History":  self._build_history_tab,
+            "📒 Live Trades":     self._build_live_trades_tab,
+            "🔍 Scanner":         self._build_scanner_tab,
+            "📈 P&F Chart":       self._build_pnf_tab,
+            "📉 Risk Metrics":    self._build_risk_metrics_tab,
+            "💼 Portfolio & Risk": self._build_portfolio_risk_tab,
+        }
+        self._built_lazy_tabs: set[str] = set()
 
         # Matplotlib canvases (packed into tab_tf1 / tab_tf2)
         # Charts remain dark-themed for readability regardless of the app's light theme
@@ -1247,7 +1265,15 @@ class UIBuilderMixin:
         self._sync_asset_menu(self.chart_asset_menu, self.chart_asset_var)
 
     def _refresh_sbt_asset_menu(self):
-        """Sync the Strategy BT asset selector with the current header asset list."""
+        """Sync the Strategy BT asset selector with the current header asset list.
+
+        The Strategy BT tab is built lazily, so this may be called (e.g. from
+        load_strategy) before the menu widget exists. Skip silently in that
+        case — _build_strategy_bt_tab re-syncs the menu when the tab is first
+        opened, so no update is lost.
+        """
+        if "🔬 Strategy BT" not in getattr(self, "_built_lazy_tabs", ()):
+            return
         self._sync_asset_menu(self.sbt_asset_menu, self.sbt_asset_var)
 
     def _sync_asset_menu(self, menu, var):
@@ -1258,8 +1284,24 @@ class UIBuilderMixin:
         if var.get() not in assets:
             var.set(assets[0])
 
+    def _ensure_tab_built(self, tab_key):
+        """Lazily construct a deferred tab's contents on first activation.
+
+        No-op for eagerly-built tabs (Live Dashboard / Strategy Builder) and
+        for tabs already built. The key is recorded *before* the builder runs
+        so a builder that triggers navigation can't recurse into itself.
+        """
+        builders = getattr(self, "_lazy_tab_builders", None)
+        if not builders or tab_key not in builders:
+            return
+        if tab_key in self._built_lazy_tabs:
+            return
+        self._built_lazy_tabs.add(tab_key)
+        builders[tab_key]()
+
     def _nav_to(self, tab_key):
         """Switch tab and update active nav button highlight."""
+        self._ensure_tab_built(tab_key)
         self.tabview.set(tab_key)
         for k, b in self._nav_btns.items():
             if k == tab_key:
@@ -1801,6 +1843,9 @@ class UIBuilderMixin:
         ctk.CTkLabel(_sb, text="← press ↻ to load assets from header",
                      font=("Arial", 9), text_color=_T3
                      ).pack(side="left", padx=(8, 0))
+        # Catch up on any header asset-list state that load_strategy tried to
+        # push while this lazily-built tab did not yet exist.
+        self._refresh_sbt_asset_menu()
 
         # ── Entry & Exit Method panel ──────────────────────────────────────────
         eem = ctk.CTkFrame(tab, fg_color=_BG2, corner_radius=8)
@@ -3188,7 +3233,7 @@ class UIBuilderMixin:
         _tlbl("Ind:")
         _PNF_INDS = ["None", "RSI", "StochRSI", "EMA", "MACD", "MACD_Hist", "CCI",
                      "ADX", "DI_plus", "DI_minus", "DI_Diff",
-                     "Aroon_Up", "Aroon_Down", "Aroon_Diff", "RSI_SMA", "PSAR"]
+                     "Aroon_Up", "Aroon_Down", "Aroon_Diff", "RSI_SMA", "PSAR", "WilliamsR"]
         self.pnf_ind_var = ctk.StringVar(value="None")
         ctk.CTkOptionMenu(
             tb, variable=self.pnf_ind_var,
@@ -5084,6 +5129,12 @@ class UIBuilderMixin:
         self._fix_scroll_region(self._risk_scroll)
 
         self._populate_risk_metrics()
+
+    # ── Tab: Portfolio & Risk ─────────────────────────────────────────────────
+
+    def _build_portfolio_risk_tab(self) -> None:
+        self._portfolio_risk_tab = PortfolioRiskTab(self.tab_portfolio)
+        self._portfolio_risk_tab.pack(fill="both", expand=True)
 
     def _refresh_regime_badge(self) -> None:
         """Read regime_state_{SYMBOL}.json and update the HMM regime badge."""

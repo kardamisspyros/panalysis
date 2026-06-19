@@ -283,6 +283,20 @@ class IndicatorFactory:
                         "DI_minus": di_minus_col, "DI_Diff": di_diff_col}
             col_name = col_map[indicator_name]
 
+        # ── TrendStrength — raw ADX line as a DIRECTIONAL rule value ─────────
+        # Identical numbers to ADX, but the name does NOT start with "ADX",
+        # so the engine routes it through the directional bull/bear path
+        # instead of the strength gate. Lets a single threshold auto-flip,
+        # e.g. "TrendStrength < 15" → BULL, "> 15" → BEAR.
+        # NOTE: ADX is direction-agnostic (uses |DI+ − DI−|); this conveys a
+        # volatility-regime signal, not a price-direction one.
+        elif indicator_name == "TrendStrength":
+            period   = int(_parse_params(param_str, [14])[0])
+            col_name = f"ADX_{period}"
+            if col_name not in df.columns:
+                # Reuse the ADX computation (no duplication).
+                df, _ = IndicatorFactory.add_indicators(df, "ADX", str(period))
+
         # ── ADX_Surge — detects a rising ADX (strengthening trend) ───────────
         elif indicator_name == "ADX_Surge":
             # Params: period, lookback window, minimum increase, absolute minimum ADX
@@ -720,5 +734,18 @@ class IndicatorFactory:
 
                 # Step 2: Calculate SMA of the RSI series
                 df[col_name] = df[rsi_col].rolling(window=sma_period).mean()
+
+        # ── Williams %R — momentum oscillator (0 to -100) ─────────────────────
+        # %R = (Highest High - Close) / (Highest High - Lowest Low) * -100
+        # Near   0 → overbought (typically > -20)
+        # Near -100 → oversold   (typically < -80)
+        elif indicator_name == "WilliamsR":
+            period   = int(_parse_params(param_str, [14])[0])
+            col_name = f"WilliamsR_{period}"
+            if col_name not in df.columns:
+                highest_high = df["High"].rolling(window=period).max()
+                lowest_low   = df["Low"].rolling(window=period).min()
+                denom        = (highest_high - lowest_low).replace(0, 1e-5)
+                df[col_name] = -100 * (highest_high - df["Close"]) / denom
 
         return df, col_name

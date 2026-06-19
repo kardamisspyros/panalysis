@@ -1,18 +1,21 @@
 """
 breadth_analyzer.py
 ===================
-Pure calculation module for S&P 500 market-breadth indicators.
+Pure calculation module for market-breadth indicators over a selectable
+index universe.
 
 Data sources:
-  - Wikipedia: S&P 500 component list (no auth required).
-  - yfinance: bulk OHLCV download for all components + SPY index proxy.
+  - Wikipedia: component lists for S&P 500 / Nasdaq-100 / Dow 30.
+  - NASDAQ Trader symbol files: full NYSE / NASDAQ universes (~thousands).
+  - yfinance: bulk OHLCV download for all components + a broad-market proxy.
 
 No tkinter/customtkinter imports. No side effects on import.
 All functions are stateless; callers own their DataFrames.
 
-Note on universe: indicators are calculated from S&P 500 components
-(~503 stocks) rather than all NYSE-listed issues. The mathematics and
-interpretation are identical; only the universe size differs.
+Note on universe: breadth is computed from whatever index is requested
+(see INDEX_NAMES). The mathematics and interpretation are identical across
+universes; only the component count — and therefore download time — differs.
+Full-exchange universes are slow and tolerate partial download failures.
 """
 
 from __future__ import annotations
@@ -29,30 +32,57 @@ logger = logging.getLogger("QuantBot.BreadthAnalyzer")
 # Wikipedia table URL for S&P 500 components
 _SP500_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
 
-# SPY is used as the broad-market price index on the chart
+# Default broad-market price proxy when an index has no explicit one.
 _INDEX_TICKER = "SPY"
 
-# Selectable index universes for the Strategy-Breadth scanner.
-# Each entry: Wikipedia URL, candidate ticker column names, and the expected
-# component-count range used to pick the right table (Wikipedia layouts shift).
+# NASDAQ Trader symbol-directory files — the canonical, no-auth source for the
+# FULL list of US-exchange-listed issues (refreshed nightly).
+#   nasdaqlisted.txt → every NASDAQ-listed security
+#   otherlisted.txt  → every non-NASDAQ issue, with an Exchange code column
+#                      (A=NYSE American, N=NYSE, P=NYSE Arca, Z=Cboe BZX, V=IEX)
+_TRADER_NASDAQ_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
+_TRADER_OTHER_URL  = "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt"
+
+# Selectable index universes. Two source kinds:
+#   "wikipedia" — scrape a component table (url/cols/row-range).
+#   "trader"    — pull a full exchange universe from the NASDAQ Trader files.
+#                 exchange="NASDAQ" → nasdaqlisted.txt; otherwise an otherlisted
+#                 Exchange code (e.g. "N" for NYSE).
+# "proxy" is the broad-market ticker drawn on the breadth chart's price panel.
 _INDEX_UNIVERSES: dict[str, dict] = {
     "S&P 500": {
+        "source":   "wikipedia",
         "url":      _SP500_URL,
         "cols":     ("Symbol", "Ticker"),
         "min_rows": 480,
         "max_rows": 520,
+        "proxy":    "SPY",
     },
     "Nasdaq-100": {
+        "source":   "wikipedia",
         "url":      "https://en.wikipedia.org/wiki/Nasdaq-100",
         "cols":     ("Ticker", "Symbol"),
         "min_rows": 90,
         "max_rows": 110,
+        "proxy":    "QQQ",
     },
     "Dow 30": {
+        "source":   "wikipedia",
         "url":      "https://en.wikipedia.org/wiki/Dow_Jones_Industrial_Average",
         "cols":     ("Symbol", "Ticker"),
         "min_rows": 25,
         "max_rows": 35,
+        "proxy":    "DIA",
+    },
+    "NYSE (full)": {
+        "source":   "trader",
+        "exchange": "N",
+        "proxy":    "^NYA",     # NYSE Composite Index
+    },
+    "NASDAQ (full)": {
+        "source":   "trader",
+        "exchange": "NASDAQ",
+        "proxy":    "^IXIC",    # NASDAQ Composite Index
     },
 }
 
@@ -60,7 +90,89 @@ _INDEX_UNIVERSES: dict[str, dict] = {
 INDEX_NAMES: list[str] = list(_INDEX_UNIVERSES.keys())
 
 
+def get_index_proxy(index_name: str) -> str:
+    """Return the broad-market price-proxy ticker for *index_name* (SPY fallback)."""
+    return _INDEX_UNIVERSES.get(index_name, {}).get("proxy", _INDEX_TICKER)
+
+
 # ── Internal helpers ──────────────────────────────────────────────────────────
+
+def _fetch_trader_symbols(exchange: str) -> list[str]:
+    """
+    Fetch a full exchange universe from the NASDAQ Trader symbol-directory files.
+
+    Parameters
+    ----------
+    exchange : str
+        ``"NASDAQ"`` to read nasdaqlisted.txt (all NASDAQ issues), or an
+        ``otherlisted.txt`` Exchange code such as ``"N"`` (NYSE) to filter that
+        file.
+
+    Filtering: common stocks only — test issues and ETFs are dropped, as are
+    symbols carrying special characters (warrants/units/preferreds) that yfinance
+    cannot resolve. Dots are converted to dashes (BRK.B → BRK-B).
+
+    Raises
+    ------
+    ValueError
+        If the file cannot be fetched or parsed.
+    """
+    if exchange == "NASDAQ":
+        url, sym_col, exch_filter = _TRADER_NASDAQ_URL, "Symbol", None
+    else:
+        url, sym_col, exch_filter = _TRADER_OTHER_URL, "ACT Symbol", exchange
+
+    try:
+        resp = requests.get(
+            url, timeout=30,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; QuantBot/1.0)"},
+        )
+        resp.raise_for_status()
+        tbl = pd.read_csv(StringIO(resp.text), sep="|", dtype=str)
+    except Exception as exc:
+        raise ValueError(
+            f"Could not fetch the NASDAQ Trader symbol file ({url}): {exc}"
+        ) from exc
+
+    if sym_col not in tbl.columns:
+        raise ValueError(
+            f"NASDAQ Trader file layout changed: column '{sym_col}' not found "
+            f"(have {list(tbl.columns)})."
+        )
+
+    # Drop the trailing "File Creation Time:..." footer row.
+    tbl = tbl[~tbl[sym_col].astype(str).str.contains("File Creation Time", na=False)]
+
+    # Common-stock filters (columns are shared by both files).
+    if "Test Issue" in tbl.columns:
+        tbl = tbl[tbl["Test Issue"] == "N"]
+    if "ETF" in tbl.columns:
+        tbl = tbl[tbl["ETF"] != "Y"]
+    if exch_filter is not None and "Exchange" in tbl.columns:
+        tbl = tbl[tbl["Exchange"] == exch_filter]
+
+    # Drop non-common-stock issues (warrants/units/rights/preferreds/notes) that
+    # barely trade and would distort breadth — identified via the security name.
+    if "Security Name" in tbl.columns:
+        _junk = (r"\b(?:warrants?|units?|rights?|preferred|depositary|debenture|"
+                 r"notes?|when[- ]issued|subordinated)\b")
+        tbl = tbl[~tbl["Security Name"].astype(str).str.contains(
+            _junk, case=False, regex=True, na=False)]
+
+    syms = tbl[sym_col].dropna().astype(str).str.strip()
+    # Drop warrants/units/preferreds and other non-resolvable tickers.
+    syms = syms[~syms.str.contains(r"[$^]", na=False, regex=True)]
+    out = syms.str.replace(".", "-", regex=False).tolist()
+    # The nullable-string dtype can yield a float NaN in tolist(); guard for it.
+    out = [s for s in out if isinstance(s, str) and s and s.lower() != "nan"]
+
+    if not out:
+        raise ValueError(
+            f"No tickers parsed from the NASDAQ Trader file for exchange "
+            f"'{exchange}'."
+        )
+    return out
+
 
 def get_index_universe(index_name: str) -> list[str]:
     """
@@ -94,6 +206,11 @@ def get_index_universe(index_name: str) -> list[str]:
             f"Valid options: {', '.join(INDEX_NAMES)}."
         )
 
+    # Full-exchange universes come from the NASDAQ Trader symbol files.
+    if spec.get("source") == "trader":
+        return _fetch_trader_symbols(spec["exchange"])
+
+    # Otherwise scrape a Wikipedia component table.
     try:
         resp = requests.get(
             spec["url"],
@@ -125,25 +242,6 @@ def get_index_universe(index_name: str) -> list[str]:
         f"(looked for columns {spec['cols']} with "
         f"{spec['min_rows']}–{spec['max_rows']} rows)."
     )
-
-
-def _get_sp500_tickers() -> list[str]:
-    """
-    Fetch the current S&P 500 component list from Wikipedia.
-
-    Thin wrapper over :func:`get_index_universe` kept for the breadth pipeline.
-
-    Returns
-    -------
-    list[str]
-        Ticker symbols with Yahoo Finance-compatible formatting.
-
-    Raises
-    ------
-    ValueError
-        If the Wikipedia page cannot be parsed.
-    """
-    return get_index_universe("S&P 500")
 
 
 def _bulk_download(tickers: list[str], start: str, end: str) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -188,13 +286,14 @@ def _bulk_download(tickers: list[str], start: str, end: str) -> tuple[pd.DataFra
 
 # ── Public functions ──────────────────────────────────────────────────────────
 
-def fetch_nyse_breadth(start: str, end: str) -> pd.DataFrame:
+def fetch_nyse_breadth(start: str, end: str, index_name: str = "S&P 500") -> pd.DataFrame:
     """
-    Calculate daily breadth statistics from S&P 500 components.
+    Calculate daily breadth statistics from a chosen index's components.
 
-    Downloads all S&P 500 component prices via yfinance, then computes
+    Downloads every component price for *index_name* via yfinance, then computes
     per-day advancing/declining counts, new-high/low counts, and
-    upside/downside volume. SPY is used as the broad-market price proxy.
+    upside/downside volume. The index's broad-market proxy (see
+    :func:`get_index_proxy`) is used as the price series.
 
     One year of extra history is fetched before *start* so that 252-day
     rolling high/low windows are fully seeded from the first returned row.
@@ -205,6 +304,10 @@ def fetch_nyse_breadth(start: str, end: str) -> pd.DataFrame:
         Start date string, e.g. "2015-01-01".
     end : str
         End date string, e.g. "2024-12-31".
+    index_name : str
+        One of :data:`INDEX_NAMES` (default "S&P 500"). Full-exchange universes
+        ("NYSE (full)", "NASDAQ (full)") download thousands of tickers and are
+        correspondingly slow, with partial failures expected and tolerated.
 
     Returns
     -------
@@ -220,7 +323,8 @@ def fetch_nyse_breadth(start: str, end: str) -> pd.DataFrame:
     ValueError
         If the component list or any download step fails.
     """
-    tickers = _get_sp500_tickers()
+    tickers = get_index_universe(index_name)
+    proxy   = get_index_proxy(index_name)
 
     # Extend start by 1 year to seed 252-day rolling windows
     ext_start = (pd.Timestamp(start) - pd.DateOffset(years=1)).strftime("%Y-%m-%d")
@@ -252,16 +356,16 @@ def fetch_nyse_breadth(start: str, end: str) -> pd.DataFrame:
 
     # Broad-market index proxy — fetch from the extended start so the seeding
     # buffer (rows before *start*) survives the inner-join below.
-    spy_raw = yf.download(
-        _INDEX_TICKER, start=ext_start, end=end,
+    proxy_raw = yf.download(
+        proxy, start=ext_start, end=end,
         progress=False, auto_adjust=True,
     )
-    if spy_raw.empty:
+    if proxy_raw.empty:
         raise ValueError(
-            f"yfinance returned no data for {_INDEX_TICKER} "
+            f"yfinance returned no data for proxy '{proxy}' "
             f"in the range {ext_start} → {end}."
         )
-    nya_close = spy_raw["Close"].squeeze().rename("NYA_Close")
+    nya_close = proxy_raw["Close"].squeeze().rename("NYA_Close")
 
     # Assemble and inner-join with the index. Pre-*start* rows are intentionally
     # retained: dropna() trims away the rolling-window warm-up (NaN) prehistory,

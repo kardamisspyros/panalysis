@@ -1,13 +1,14 @@
 {
-  "symbol": "MSFT",
-  "interval": "D",
-  "timestamp": "2026-06-07T08:33:23",
-  "direction": "BEAR",
+  "symbol": "GC=F",
+  "interval": "5",
+  "timestamp": "2026-06-18T16:28:34",
+  "direction": "BULL",
   "active_patterns": [
     "Ascending Triple Top",
     "Bearish Resistance Line Break",
     "Bearish Sell with Falling Top",
     "Bearish Support Line Break",
+    "Bearish Triangle Breakdown",
     "Bullish Buy with Rising Bottom",
     "Bullish Resistance Line Break",
     "Bullish Support Line Break",
@@ -17,10 +18,11 @@
     "Simple Bullish Buy",
     "Spread Triple Bottom",
     "Spread Triple Top",
+    "Triple Bottom Breakdown",
     "Triple Top Breakout"
   ],
-  "box_size": 10.0,
-  "active_col": 55,
-  "last_price": 416.6700134277344,
+  "box_size": 5.0,
+  "active_col": 96,
+  "last_price": 4280.60009765625,
   "valid": true
 }

@@ -1,0 +1,35 @@
+{
+  "portfolio_id": "paper_v1",
+  "capital": 10000,
+  "currency": "USD",
+  "created_at": "2026-06-19",
+  "positions": [
+    {
+      "ticker": "AAPL",
+      "position_type": "stock",
+      "shares": 10,
+      "avg_cost": 175.00,
+      "entry_date": "2025-01-15",
+      "currency": "USD"
+    },
+    {
+      "ticker": "SPY",
+      "position_type": "etf",
+      "shares": 5,
+      "avg_cost": 480.00,
+      "entry_date": "2025-01-20",
+      "currency": "USD"
+    },
+    {
+      "ticker": "AAPL",
+      "position_type": "option",
+      "option_type": "call",
+      "strike": 180.0,
+      "expiry": "2026-12-19",
+      "contracts": 2,
+      "avg_cost": 3.50,
+      "entry_date": "2025-01-15",
+      "currency": "USD"
+    }
+  ]
+}

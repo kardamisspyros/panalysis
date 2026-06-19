@@ -1,0 +1,526 @@
+from __future__ import annotations
+
+import logging
+import threading
+from datetime import datetime
+from typing import Optional
+
+import customtkinter as ctk
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+
+from analytics.risk_engine import RiskEngine, RiskReport
+from connectors.base_connector import BaseConnector
+from connectors.ibkr_connector import IBKRConnector
+from connectors.yfinance_connector import YFinanceConnector
+
+logger = logging.getLogger("QuantBot.PortfolioRiskTab")
+
+# Palette — matches ui_builder.py
+_BG0 = "#f0f0f0"
+_BG1 = "#ffffff"
+_BG2 = "#f7f7f7"
+_BG3 = "#e5e5e5"
+_T1  = "#111111"
+_T2  = "#444444"
+_T3  = "#888888"
+_GRN = "#28a745"
+_RED = "#dc3545"
+
+_FONT_H  = ("Arial", 12, "bold")
+_FONT_B  = ("Arial", 11, "bold")
+_FONT_N  = ("Arial", 11)
+_FONT_SM = ("Arial", 10)
+
+_STOCK_COLS  = ["Ticker", "Type", "Shares", "Avg Cost", "Price", "P&L $", "P&L %", "Weight", "Beta"]
+_OPTION_COLS = ["Ticker", "Type", "Strike", "Expiry", "Contracts", "Avg Prem", "Curr Prem", "P&L $", "Delta", "Theta", "Vega", "IV"]
+
+
+
+
+class PortfolioRiskTab(ctk.CTkFrame):
+
+    def __init__(self, parent: ctk.CTkBaseClass, **kwargs) -> None:
+        super().__init__(parent, fg_color=_BG0, **kwargs)
+
+        self._connector: BaseConnector = YFinanceConnector()
+        self._risk_engine = RiskEngine()
+        self._report: Optional[RiskReport] = None
+        self._loading = False
+
+        self._build_top_bar()
+        self._build_positions_table()
+        self._build_risk_panels()
+
+    # ── Top Bar ───────────────────────────────────────────────────────────────
+
+    def _build_top_bar(self) -> None:
+        bar = ctk.CTkFrame(self, fg_color=_BG1, corner_radius=0)
+        bar.pack(fill="x", padx=0, pady=(0, 4))
+
+        self._source_btn = ctk.CTkSegmentedButton(
+            bar,
+            values=["Paper (yfinance)", "Live (IBKR)"],
+            command=self._on_source_change,
+            fg_color=_BG3,
+            selected_color=_T1,
+            selected_hover_color=_T2,
+            text_color=_T1,
+            font=_FONT_N,
+        )
+        self._source_btn.set("Paper (yfinance)")
+        self._source_btn.pack(side="left", padx=12, pady=8)
+
+        ctk.CTkButton(
+            bar,
+            text="Refresh",
+            command=self._on_refresh,
+            width=80,
+            fg_color=_BG3,
+            hover_color="#d5d5d5",
+            text_color=_T1,
+            font=_FONT_B,
+            corner_radius=5,
+        ).pack(side="left", padx=(0, 12), pady=8)
+
+        self._lbl_updated = ctk.CTkLabel(
+            bar, text="Last updated: —", font=_FONT_SM, text_color=_T3
+        )
+        self._lbl_updated.pack(side="left", padx=(0, 20), pady=8)
+
+        self._lbl_total_val = ctk.CTkLabel(bar, text="Total: —", font=_FONT_B, text_color=_T1)
+        self._lbl_pnl       = ctk.CTkLabel(bar, text="P&L: —",   font=_FONT_B, text_color=_T1)
+        self._lbl_delta     = ctk.CTkLabel(bar, text="ΔNet: —",  font=_FONT_B, text_color=_T1)
+        self._lbl_theta     = ctk.CTkLabel(bar, text="Θ/day: —", font=_FONT_B, text_color=_T1)
+
+        for lbl in (self._lbl_total_val, self._lbl_pnl, self._lbl_delta, self._lbl_theta):
+            lbl.pack(side="left", padx=10, pady=8)
+
+        self._add_btn = ctk.CTkButton(
+            bar,
+            text="＋ Add Position",
+            command=self._open_trade_form,
+            width=120,
+            fg_color=_GRN,
+            hover_color="#2e7d32",
+            text_color="#ffffff",
+            font=_FONT_B,
+            corner_radius=5,
+        )
+        self._add_btn.pack(side="right", padx=12, pady=8)
+
+    # ── Positions Table ───────────────────────────────────────────────────────
+
+    def _build_positions_table(self) -> None:
+        frame = ctk.CTkFrame(self, fg_color=_BG1, corner_radius=6)
+        frame.pack(fill="x", padx=8, pady=(0, 4))
+
+        ctk.CTkLabel(
+            frame, text="Positions", font=_FONT_H, text_color=_T1
+        ).pack(anchor="w", padx=12, pady=(8, 4))
+
+        self._positions_scroll = ctk.CTkScrollableFrame(
+            frame, fg_color=_BG2, height=200
+        )
+        self._positions_scroll.configure(fg_color=_BG2)
+        self._positions_scroll.pack(fill="x", padx=8, pady=(0, 8))
+
+        self._pos_header_row: list[ctk.CTkLabel] = []
+        self._pos_data_rows: list[list[ctk.CTkLabel]] = []
+
+    def _render_positions(self, report: RiskReport) -> None:
+        for w in self._positions_scroll.winfo_children():
+            w.destroy()
+        self._pos_data_rows.clear()
+
+        has_stocks  = bool(report.stock_rows)
+        has_options = bool(report.option_rows)
+
+        if has_stocks:
+            self._render_header(self._positions_scroll, _STOCK_COLS)
+            for row in report.stock_rows:
+                pnl = row.unrealized_pnl
+                pnl_pct = row.unrealized_pnl_pct
+                pnl_color = _GRN if pnl and pnl >= 0 else _RED
+                values = [
+                    row.ticker,
+                    row.position_type.upper(),
+                    f"{row.shares:.0f}",
+                    f"${row.avg_cost:.2f}",
+                    f"${row.current_price:.2f}" if row.current_price else "—",
+                    f"${pnl:.2f}" if pnl is not None else "—",
+                    f"{pnl_pct:.1f}%" if pnl_pct is not None else "—",
+                    f"{row.weight_pct:.1f}%",
+                    f"{row.beta:.2f}" if row.beta is not None else "—",
+                ]
+                colors = [_T1] * len(values)
+                colors[5] = pnl_color
+                colors[6] = pnl_color
+                self._render_data_row(self._positions_scroll, values, colors)
+
+        if has_options:
+            if has_stocks:
+                ctk.CTkFrame(
+                    self._positions_scroll, height=1, fg_color=_BG3
+                ).pack(fill="x", padx=4, pady=4)
+            self._render_header(self._positions_scroll, _OPTION_COLS)
+            for row in report.option_rows:
+                pnl = row.unrealized_pnl
+                pnl_pct = row.unrealized_pnl_pct
+                pnl_color = _GRN if pnl and pnl >= 0 else _RED
+                values = [
+                    row.ticker,
+                    row.option_type.upper(),
+                    f"${row.strike:.0f}",
+                    str(row.expiry),
+                    str(row.contracts),
+                    f"${row.avg_cost:.2f}",
+                    f"${row.current_premium:.2f}" if row.current_premium is not None else "—",
+                    f"${pnl:.2f}" if pnl is not None else "—",
+                    f"{row.delta:.3f}" if row.delta is not None else "—",
+                    f"${row.theta:.2f}" if row.theta is not None else "—",
+                    f"${row.vega:.2f}" if row.vega is not None else "—",
+                    f"{row.iv:.1%}" if row.iv is not None else "—",
+                ]
+                colors = [_T1] * len(values)
+                colors[7] = pnl_color
+                self._render_data_row(self._positions_scroll, values, colors)
+
+    def _render_header(self, parent: ctk.CTkScrollableFrame, cols: list[str]) -> None:
+        hdr = ctk.CTkFrame(parent, fg_color=_BG3, corner_radius=4)
+        hdr.pack(fill="x", padx=4, pady=(4, 0))
+        for col in cols:
+            ctk.CTkLabel(
+                hdr, text=col, font=_FONT_SM, text_color=_T2, anchor="w"
+            ).pack(side="left", padx=8, pady=4, expand=True)
+
+    def _render_data_row(
+        self, parent: ctk.CTkScrollableFrame, values: list[str], colors: list[str]
+    ) -> None:
+        row = ctk.CTkFrame(parent, fg_color=_BG1, corner_radius=0)
+        row.pack(fill="x", padx=4, pady=1)
+        for val, color in zip(values, colors):
+            ctk.CTkLabel(
+                row, text=val, font=_FONT_SM, text_color=color, anchor="w"
+            ).pack(side="left", padx=8, pady=3, expand=True)
+
+    # ── Risk Panels ───────────────────────────────────────────────────────────
+
+    def _build_risk_panels(self) -> None:
+        self._risk_tabs = ctk.CTkTabview(
+            self,
+            fg_color=_BG1,
+            segmented_button_fg_color=_BG1,
+            segmented_button_selected_color=_BG3,
+            segmented_button_selected_hover_color="#d5d5d5",
+            segmented_button_unselected_color=_BG1,
+            text_color=_T2,
+        )
+        self._risk_tabs.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        self._tab_greeks  = self._risk_tabs.add("Greeks")
+        self._tab_metrics = self._risk_tabs.add("Risk Metrics")
+        self._tab_corr    = self._risk_tabs.add("Correlation")
+
+        self._greeks_scroll = ctk.CTkScrollableFrame(
+            self._tab_greeks, fg_color=_BG2
+        )
+        self._greeks_scroll.pack(fill="both", expand=True, padx=4, pady=4)
+
+        self._metrics_frame = ctk.CTkScrollableFrame(
+            self._tab_metrics, fg_color=_BG2
+        )
+        self._metrics_frame.pack(fill="both", expand=True, padx=4, pady=4)
+
+        self._corr_frame = ctk.CTkFrame(self._tab_corr, fg_color=_BG2)
+        self._corr_frame.pack(fill="both", expand=True, padx=4, pady=4)
+
+    def _render_risk_panels(self, report: RiskReport) -> None:
+        self._render_greeks(report)
+        self._render_metrics(report)
+        self._render_correlation(report)
+
+    def _render_greeks(self, report: RiskReport) -> None:
+        for w in self._greeks_scroll.winfo_children():
+            w.destroy()
+
+        pg = report.portfolio_greeks
+        if pg is None or not pg.positions:
+            ctk.CTkLabel(
+                self._greeks_scroll, text="No options with Greeks available.",
+                font=_FONT_N, text_color=_T3
+            ).pack(padx=8, pady=8)
+            return
+
+        cols = ["Ticker", "Type", "Strike", "Expiry", "Delta", "Gamma", "Theta/day", "Vega/1%", "IV"]
+        self._render_header(self._greeks_scroll, cols)
+        for og in pg.positions:
+            values = [
+                og.ticker, og.option_type.upper(), f"${og.strike:.0f}", str(og.expiry),
+                f"{og.delta:.4f}", f"{og.gamma:.4f}",
+                f"${og.theta:.2f}", f"${og.vega:.2f}", f"{og.iv:.1%}",
+            ]
+            self._render_data_row(self._greeks_scroll, values, [_T1] * len(values))
+
+        ctk.CTkFrame(self._greeks_scroll, height=1, fg_color=_BG3).pack(fill="x", padx=4, pady=6)
+        agg = ctk.CTkFrame(self._greeks_scroll, fg_color=_BG3, corner_radius=6)
+        agg.pack(fill="x", padx=4, pady=4)
+        for label, val in [
+            ("Net Delta", f"{pg.net_delta:.2f}"),
+            ("Total Theta", f"${pg.total_theta:.2f}/day"),
+            ("Net Vega", f"${pg.net_vega:.2f}"),
+            ("Net Gamma", f"{pg.net_gamma:.4f}"),
+        ]:
+            row = ctk.CTkFrame(agg, fg_color="transparent")
+            row.pack(fill="x", padx=8, pady=2)
+            ctk.CTkLabel(row, text=label, font=_FONT_B, text_color=_T2, width=120, anchor="w").pack(side="left")
+            ctk.CTkLabel(row, text=val,   font=_FONT_B, text_color=_T1, anchor="w").pack(side="left", padx=8)
+
+    def _render_metrics(self, report: RiskReport) -> None:
+        for w in self._metrics_frame.winfo_children():
+            w.destroy()
+
+        pairs = [
+            ("VaR 95% (1-day)",    f"${report.var_95_1day:,.0f}"),
+            ("Sharpe Ratio",       f"{report.sharpe_ratio:.2f}"),
+            ("Sortino Ratio",      f"{report.sortino_ratio:.2f}"),
+            ("Max Drawdown",       f"{report.max_drawdown:.1%}"),
+            ("Beta-Wtd Delta",     f"{report.beta_weighted_delta:.3f}"),
+        ]
+        for label, val in pairs:
+            row = ctk.CTkFrame(self._metrics_frame, fg_color=_BG1, corner_radius=4)
+            row.pack(fill="x", padx=4, pady=2)
+            ctk.CTkLabel(row, text=label, font=_FONT_N, text_color=_T2, width=180, anchor="w").pack(side="left", padx=8, pady=4)
+            ctk.CTkLabel(row, text=val,   font=_FONT_B, text_color=_T1, anchor="w").pack(side="left", padx=8)
+
+        if report.sector_weights:
+            ctk.CTkLabel(
+                self._metrics_frame, text="Sector Weights", font=_FONT_H, text_color=_T1
+            ).pack(anchor="w", padx=8, pady=(12, 4))
+            for sector, wt in sorted(report.sector_weights.items(), key=lambda x: -x[1]):
+                row = ctk.CTkFrame(self._metrics_frame, fg_color=_BG1, corner_radius=4)
+                row.pack(fill="x", padx=4, pady=2)
+                ctk.CTkLabel(row, text=sector, font=_FONT_N, text_color=_T2, width=180, anchor="w").pack(side="left", padx=8, pady=4)
+                ctk.CTkLabel(row, text=f"{wt:.1f}%", font=_FONT_B, text_color=_T1, anchor="w").pack(side="left", padx=8)
+
+    def _render_correlation(self, report: RiskReport) -> None:
+        for w in self._corr_frame.winfo_children():
+            w.destroy()
+
+        corr = report.correlation_matrix
+        if corr.empty or len(corr) < 2:
+            ctk.CTkLabel(
+                self._corr_frame,
+                text="Need at least 2 equity positions for correlation.",
+                font=_FONT_N, text_color=_T3,
+            ).pack(padx=8, pady=8)
+            return
+
+        fig, ax = plt.subplots(figsize=(max(4, len(corr)), max(3, len(corr) * 0.8)))
+        fig.patch.set_facecolor(_BG2)
+        ax.set_facecolor(_BG2)
+        im = ax.imshow(corr.values, cmap="RdYlGn", vmin=-1, vmax=1)
+        ax.set_xticks(range(len(corr.columns)))
+        ax.set_yticks(range(len(corr.index)))
+        ax.set_xticklabels(corr.columns, rotation=45, ha="right", fontsize=9, color=_T1)
+        ax.set_yticklabels(corr.index, fontsize=9, color=_T1)
+        for i in range(len(corr.index)):
+            for j in range(len(corr.columns)):
+                ax.text(j, i, f"{corr.iloc[i, j]:.2f}", ha="center", va="center", fontsize=8)
+        fig.colorbar(im, ax=ax)
+        fig.tight_layout()
+
+        canvas = FigureCanvasTkAgg(fig, master=self._corr_frame)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill="both", expand=True)
+        plt.close(fig)
+
+    # ── Top Bar Summary ───────────────────────────────────────────────────────
+
+    def _update_summary(self, report: RiskReport) -> None:
+        mv = report.total_market_value
+        pnl = report.total_unrealized_pnl
+        pnl_color = _GRN if pnl >= 0 else _RED
+        nd = report.portfolio_greeks.net_delta if report.portfolio_greeks else 0.0
+        th = report.portfolio_greeks.total_theta if report.portfolio_greeks else 0.0
+
+        self._lbl_total_val.configure(text=f"Total: ${mv:,.0f}")
+        self._lbl_pnl.configure(text=f"P&L: ${pnl:+,.0f}", text_color=pnl_color)
+        self._lbl_delta.configure(text=f"ΔNet: {nd:.2f}")
+        self._lbl_theta.configure(text=f"Θ/day: ${th:.2f}")
+        self._lbl_updated.configure(
+            text=f"Last updated: {datetime.now().strftime('%H:%M:%S')}"
+        )
+
+    # ── Source Selector ───────────────────────────────────────────────────────
+
+    def _on_source_change(self, value: str) -> None:
+        if value == "Live (IBKR)":
+            self._connector = IBKRConnector()
+            self._add_btn.configure(state="disabled", fg_color=_BG3, text_color=_T3)
+        else:
+            self._connector = YFinanceConnector()
+            self._add_btn.configure(state="normal", fg_color=_GRN, text_color="#ffffff")
+
+    # ── Refresh ───────────────────────────────────────────────────────────────
+
+    def _on_refresh(self) -> None:
+        if self._loading:
+            return
+        self._loading = True
+        threading.Thread(target=self._fetch_and_render, daemon=True).start()
+
+    def _fetch_and_render(self) -> None:
+        try:
+            portfolio, market_data = self._connector.get_portfolio()
+            report = self._risk_engine.calculate(portfolio, market_data)
+            self.after(0, self._apply_report, report)
+        except (ConnectionError, PermissionError) as exc:
+            self.after(0, self._show_error, str(exc))
+        except Exception as exc:
+            logger.exception("Unexpected error in portfolio refresh")
+            self.after(0, self._show_error, f"Unexpected error: {exc}")
+        finally:
+            self._loading = False
+
+    def _apply_report(self, report: RiskReport) -> None:
+        self._report = report
+        self._update_summary(report)
+        self._render_positions(report)
+        self._render_risk_panels(report)
+
+    def _show_error(self, msg: str) -> None:
+        for w in self._positions_scroll.winfo_children():
+            w.destroy()
+        ctk.CTkLabel(
+            self._positions_scroll, text=f"Error: {msg}",
+            font=_FONT_N, text_color=_RED,
+        ).pack(padx=8, pady=8)
+
+    # ── Trade Entry Form ──────────────────────────────────────────────────────
+
+    def _open_trade_form(self) -> None:
+        form = _TradeEntryToplevel(self)
+        form.focus()
+
+
+class _TradeEntryToplevel(ctk.CTkToplevel):
+
+    def __init__(self, parent: PortfolioRiskTab) -> None:
+        super().__init__(parent)
+        self._parent = parent
+        self.title("Add Position")
+        self.geometry("400x480")
+        self.resizable(False, False)
+
+        self._type_var = ctk.StringVar(value="Stock")
+        ctk.CTkSegmentedButton(
+            self,
+            values=["Stock", "ETF", "Option"],
+            variable=self._type_var,
+            command=self._on_type_change,
+            fg_color=_BG3,
+            selected_color=_T1,
+            selected_hover_color=_T2,
+            text_color=_T1,
+        ).pack(fill="x", padx=16, pady=12)
+
+        self._fields_frame = ctk.CTkFrame(self, fg_color="transparent")
+        self._fields_frame.pack(fill="both", expand=True, padx=16)
+
+        self._build_stock_fields()
+
+        ctk.CTkButton(
+            self,
+            text="Add",
+            command=self._on_submit,
+            fg_color=_GRN,
+            hover_color="#2e7d32",
+            text_color="#ffffff",
+            font=_FONT_B,
+            corner_radius=5,
+        ).pack(fill="x", padx=16, pady=12)
+
+    def _field(self, label: str) -> ctk.CTkEntry:
+        ctk.CTkLabel(
+            self._fields_frame, text=label, font=_FONT_SM, text_color=_T2, anchor="w"
+        ).pack(fill="x", pady=(6, 0))
+        entry = ctk.CTkEntry(
+            self._fields_frame,
+            fg_color=_BG1, border_color=_BG3, text_color=_T1,
+            font=_FONT_N, corner_radius=4,
+        )
+        entry.pack(fill="x", pady=(0, 2))
+        return entry
+
+    def _clear_fields(self) -> None:
+        for w in self._fields_frame.winfo_children():
+            w.destroy()
+
+    def _build_stock_fields(self) -> None:
+        self._e_ticker = self._field("Ticker")
+        self._e_shares = self._field("Shares")
+        self._e_price  = self._field("Avg Cost (price per share)")
+        self._e_date   = self._field("Entry Date (YYYY-MM-DD)")
+        self._e_otype  = None
+
+    def _build_option_fields(self) -> None:
+        self._e_ticker    = self._field("Ticker (underlying)")
+        self._e_otype_seg = ctk.CTkSegmentedButton(
+            self._fields_frame,
+            values=["call", "put"],
+            fg_color=_BG3, selected_color=_T1, text_color=_T1,
+        )
+        self._e_otype_seg.set("call")
+        self._e_otype_seg.pack(fill="x", pady=(4, 2))
+        self._e_strike    = self._field("Strike Price")
+        self._e_expiry    = self._field("Expiry (YYYY-MM-DD)")
+        self._e_contracts = self._field("Contracts")
+        self._e_premium   = self._field("Avg Premium (per share)")
+        self._e_date      = self._field("Entry Date (YYYY-MM-DD)")
+
+    def _on_type_change(self, value: str) -> None:
+        self._clear_fields()
+        if value == "Option":
+            self._build_option_fields()
+        else:
+            self._build_stock_fields()
+
+    def _on_submit(self) -> None:
+        pos_type = self._type_var.get().lower()
+        if pos_type == "etf":
+            actual_type = "etf"
+        elif pos_type == "stock":
+            actual_type = "stock"
+        else:
+            actual_type = "option"
+
+        try:
+            if actual_type in ("stock", "etf"):
+                data = {
+                    "ticker": self._e_ticker.get().strip().upper(),
+                    "position_type": actual_type,
+                    "shares": float(self._e_shares.get()),
+                    "avg_cost": float(self._e_price.get()),
+                    "entry_date": self._e_date.get().strip(),
+                    "currency": "USD",
+                }
+            else:
+                data = {
+                    "ticker": self._e_ticker.get().strip().upper(),
+                    "position_type": "option",
+                    "option_type": self._e_otype_seg.get(),
+                    "strike": float(self._e_strike.get()),
+                    "expiry": self._e_expiry.get().strip(),
+                    "contracts": int(self._e_contracts.get()),
+                    "avg_cost": float(self._e_premium.get()),
+                    "entry_date": self._e_date.get().strip(),
+                    "currency": "USD",
+                }
+        except ValueError as exc:
+            logger.warning("Invalid form input: %s", exc)
+            return
+
+        if isinstance(self._parent._connector, YFinanceConnector):
+            self._parent._connector.save_position(data)
+        self.destroy()

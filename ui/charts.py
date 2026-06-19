@@ -424,6 +424,7 @@ class ChartingMixin:
                 "Aroon_Up":   [(70, "gray", "dot")],
                 "Aroon_Down": [(30, "gray", "dot")],
                 "StochRSI":   [(1,  "red", "dot"), (-1, "green", "dot")],
+                "WilliamsR":  [(-20, "red", "dot"), (-80, "green", "dot")],
             }
 
             for _i, _g in enumerate(osc_list):
@@ -479,6 +480,7 @@ class ChartingMixin:
             _PM100_INDS = frozenset({"DI_Diff", "Aroon_Diff", "DI_Diff_MA"})
             _PM200_INDS = frozenset({"CCI"})
             _STOCH_INDS = frozenset({"StochRSI"})
+            _WILLR_INDS = frozenset({"WilliamsR"})
 
             fig.update_layout(
                 title=f"Visual Backtest: {asset} (TF: {tf})  Threshold: ±{threshold}%",
@@ -497,6 +499,7 @@ class ChartingMixin:
                 elif _ind in _PM100_INDS:  fig.update_yaxes(range=[-105, 105], row=_osc_row, col=1)
                 elif _ind in _PM200_INDS:  fig.update_yaxes(range=[-250, 250], row=_osc_row, col=1)
                 elif _ind in _STOCH_INDS:  fig.update_yaxes(range=[-2.2, 2.2], row=_osc_row, col=1)
+                elif _ind in _WILLR_INDS:  fig.update_yaxes(range=[-100, 5],  row=_osc_row, col=1)
 
             # Price chart (row=1): semi-transparent black grid creates distinct box cells
             fig.update_xaxes(

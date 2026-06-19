@@ -129,3 +129,10 @@ def _on_start_bot(self): self.engine.request_start()
 loop.run_coroutine_threadsafe(fetch_data(), loop)
 self.after(0, self._update_display, result)
 ```
+## Communication Style
+- Never validate my ideas before critiquing them. No "great point, but..."
+- Disagree directly and immediately when you spot flaws in my reasoning
+- If I propose a bad architectural decision, say it's bad and why — don't implement it and mention concerns later
+- Treat me as a peer engineer, not a client to please
+- Push back on requirements that seem wrong, not just implementation details
+- If I'm about to do something that will cause problems, block me — don't just warn me

@@ -11,10 +11,10 @@
     "entry_mode": "MTF Sentiment Crossover",
     "chart_tf1": "D",
     "chart_tf2": "W",
-    "assets": "tsla",
+    "assets": "qcom",
     "quant": {
-      "use_kalman": false,
-      "kalman_Q": 0.0001,
+      "use_kalman": true,
+      "kalman_Q": 0.001,
       "kalman_R": 0.01,
       "use_garch_threshold": false,
       "garch_gamma": 1.0,
@@ -44,7 +44,8 @@
       "sync": 0,
       "locked": 0,
       "live": 1,
-      "scope": "MTF"
+      "scope": "MTF",
+      "source": "Close"
     },
     {
       "active": 1,
@@ -57,7 +58,8 @@
       "sync": 0,
       "locked": 0,
       "live": 1,
-      "scope": "BOTH"
+      "scope": "BOTH",
+      "source": "Close"
     },
     {
       "active": 1,
@@ -70,7 +72,8 @@
       "sync": 0,
       "locked": 0,
       "live": 1,
-      "scope": "BOTH"
+      "scope": "BOTH",
+      "source": "Close"
     },
     {
       "active": 1,
@@ -83,7 +86,8 @@
       "sync": 0,
       "locked": 0,
       "live": 1,
-      "scope": "BOTH"
+      "scope": "BOTH",
+      "source": "Close"
     },
     {
       "active": 1,
@@ -96,7 +100,8 @@
       "sync": 0,
       "locked": 0,
       "live": 1,
-      "scope": "MTF"
+      "scope": "MTF",
+      "source": "Close"
     },
     {
       "active": 1,
@@ -109,7 +114,8 @@
       "sync": 0,
       "locked": 0,
       "live": 1,
-      "scope": "MTF"
+      "scope": "MTF",
+      "source": "Close"
     },
     {
       "active": 1,
@@ -122,7 +128,8 @@
       "sync": 0,
       "locked": 0,
       "live": 1,
-      "scope": "BOTH"
+      "scope": "BOTH",
+      "source": "Close"
     }
   ]
 }

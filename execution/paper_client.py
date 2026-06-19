@@ -190,11 +190,24 @@ class PaperBrokerClient:
             snapshot = {k: dict(v) for k, v in self._positions.items()
                         if v.get("size", 0) > 1e-9}
 
+        syms = [s for s in snapshot if not (symbol and s != symbol)]
+        # Fetch every position's mark price concurrently — each _fetch_mark_price
+        # is a blocking yfinance HTTP call, so a serial loop made refresh latency
+        # scale with the number of open positions. gather + to_thread collapses
+        # N round-trips into one concurrent batch. return_exceptions=True keeps a
+        # single symbol's failure from aborting the whole batch (and is robust
+        # even if _fetch_mark_price's blanket except is ever narrowed); any
+        # exception is coerced to None below, matching the no-price path.
+        marks = await asyncio.gather(
+            *(asyncio.to_thread(_fetch_mark_price, s) for s in syms),
+            return_exceptions=True,
+        )
+
         result: list[PositionInfo] = []
-        for sym, pos in snapshot.items():
-            if symbol and sym != symbol:
-                continue
-            mark = await asyncio.to_thread(_fetch_mark_price, sym)
+        for sym, mark in zip(syms, marks):
+            if isinstance(mark, BaseException):
+                mark = None
+            pos = snapshot[sym]
             upnl = 0.0
             if mark is not None:
                 upnl = (
@@ -212,6 +225,7 @@ class PaperBrokerClient:
                 leverage       = pos.get("leverage", 1.0),
                 tp_price       = pos.get("tp_price"),
                 sl_price       = pos.get("sl_price"),
+                mark_price     = mark,
             ))
         return PositionsResult(success=True, positions=result)
 
