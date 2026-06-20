@@ -310,7 +310,7 @@ class BotEngineMixin:
             except Exception:
                 limit = 500
 
-            entry_mode      = self.entry_mode_menu.get()
+            entry_mode      = getattr(self, "_entry_mode", "MTF Sentiment Crossover")
             rules_snap      = self._snapshot_rules()
             fetch_candles   = max(limit + WARMUP_CANDLES, MIN_FETCH_CANDLES)
         except Exception as exc:
@@ -1174,7 +1174,7 @@ class BotEngineMixin:
             self.run_btn.configure(state="normal", text="CHECK LIVE SENTIMENT")
             return
 
-        entry_mode   = self.entry_mode_menu.get()
+        entry_mode   = getattr(self, "_entry_mode", "MTF Sentiment Crossover")
         tf1          = self.chart_tf1_menu.get()
         tf2          = self.chart_tf2_menu.get()
         tfs_to_check = [tf1, tf2]
@@ -1403,10 +1403,19 @@ class BotEngineMixin:
                 # Ŝ_t when Kalman ON; equals raw mtf_score when OFF (identity)
                 effective_score = _ov_result.s_hat
 
-                # Hysteresis on Ŝ_t (D3: consistent with verdict)
-                if effective_score <= 0 and state != TradeState.IN_BULL.value:
+                # Re-arm flags — canonical crossover logic, identical to
+                # strategy_backtest._detect_signals so the live dashboard agrees
+                # with the backtest bar-for-bar:
+                #   • arm on the RAW score (smoothing must not affect arming),
+                #   • at the opposite ±threshold band (not 0),
+                #   • with NO position-state guard.
+                # The previous Ŝ_t / 0 / `state != IN_BULL` version skipped the
+                # re-arm on the very candle the score flipped out of the bull band,
+                # so a rapid opposite-then-back flip across 1–2 candles dropped the
+                # re-entry (the reported visual-backtest symptom, sourced here).
+                if mtf_score <= -threshold:
                     bull_can_fire = True
-                if effective_score >= 0 and state != TradeState.IN_BEAR.value:
+                if mtf_score >= threshold:
                     bear_can_fire = True
 
                 # Use TF1 filter when tf == tf1, else TF2 filter
@@ -2117,7 +2126,18 @@ class BotEngineMixin:
             threshold_snap = int(self.threshold_tf1_entry.get())
         except Exception:
             threshold_snap = 50
-        entry_mode_snap = self.entry_mode_menu.get()
+        # Read the separate trigger field (same fallback as the live/visual paths:
+        # trigger <= 0 means "unset" → fall back to the arm threshold). Forcing
+        # trigger = threshold here diverged the strategy stats from the visual
+        # backtest, live dashboard, scanner, and paper-restore, all of which honor
+        # the distinct trigger field.
+        try:
+            trigger_snap = float(self.trigger_tf1_entry.get())
+            if trigger_snap <= 0:
+                trigger_snap = float(threshold_snap)
+        except Exception:
+            trigger_snap = float(threshold_snap)
+        entry_mode_snap = getattr(self, "_entry_mode", "MTF Sentiment Crossover")
         tf1_snap = self.chart_tf1_menu.get()
         tf2_snap = self.chart_tf2_menu.get()
         rules_snap = self._snapshot_rules()
@@ -2126,7 +2146,7 @@ class BotEngineMixin:
             try:
                 from strategy_backtest import run_backtest, run_backtest_aligned
                 threshold  = threshold_snap
-                trigger    = threshold
+                trigger    = trigger_snap
                 entry_mode = entry_mode_snap
 
                 cache = {}
@@ -2236,7 +2256,14 @@ class BotEngineMixin:
             threshold_snap = int(self.threshold_tf1_entry.get())
         except Exception:
             threshold_snap = 50
-        entry_mode_snap = self.entry_mode_menu.get()
+        # Honor the separate trigger field (see run_strategy_backtest_threaded).
+        try:
+            trigger_snap = float(self.trigger_tf1_entry.get())
+            if trigger_snap <= 0:
+                trigger_snap = float(threshold_snap)
+        except Exception:
+            trigger_snap = float(threshold_snap)
+        entry_mode_snap = getattr(self, "_entry_mode", "MTF Sentiment Crossover")
         tf1_snap   = self.chart_tf1_menu.get()
         tf2_snap   = self.chart_tf2_menu.get()
         rules_snap = self._snapshot_rules()
@@ -2251,6 +2278,7 @@ class BotEngineMixin:
             try:
                 from strategy_backtest import optimize_tp_sl, optimize_tp_sl_aligned
                 threshold  = threshold_snap
+                trigger    = trigger_snap
                 entry_mode = entry_mode_snap
 
                 cache = {}
@@ -2273,7 +2301,7 @@ class BotEngineMixin:
                             df2 = df2[df2["Time"] >= dt]
                     result = optimize_tp_sl_aligned(
                         df1, df2, tp_values=tp_vals, sl_values=sl_vals,
-                        threshold=threshold, trigger=threshold,
+                        threshold=threshold, trigger=trigger,
                         entry_mode=entry_mode, metric=metric,
                         progress_cb=_progress, reverse=opt_reverse)
                 else:
@@ -2288,7 +2316,7 @@ class BotEngineMixin:
                             df_scored = df_scored[df_scored["Time"] >= dt]
                     result = optimize_tp_sl(
                         df_scored, tp_values=tp_vals, sl_values=sl_vals,
-                        threshold=threshold, trigger=threshold,
+                        threshold=threshold, trigger=trigger,
                         entry_mode=entry_mode, metric=metric,
                         progress_cb=_progress, reverse=opt_reverse)
 
@@ -2780,9 +2808,13 @@ class BotEngineMixin:
                 sym, enforce_tf=tf, context_tf=tf,
                 cache=data_cache, respect_live=False, rules_snap=_rules_stf)
 
-            if mtf_score <= 0 and state != TradeState.IN_BULL.value:
+            # Re-arm at the opposite ±threshold band with no state guard —
+            # canonical crossover logic, identical to the live waterfall and
+            # strategy_backtest._detect_signals. Fixes dropped re-entries on rapid
+            # opposite-then-back flips across 1–2 candles.
+            if mtf_score <= -threshold:
                 bull_can_fire = True
-            if mtf_score >= 0 and state != TradeState.IN_BEAR.value:
+            if mtf_score >= threshold:
                 bear_can_fire = True
 
             if state == TradeState.NONE.value:

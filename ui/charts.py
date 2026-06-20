@@ -138,7 +138,9 @@ class ChartingMixin:
         self.backtest_chart_btn_tf2.configure(state="disabled")
 
         asset      = assets[0]
-        entry_mode = self.entry_mode_menu.get()
+        # entry_mode_menu lives in the lazily-built Strategy BT tab and may not
+        # exist yet; read the canonical value kept in sync by _on_entry_mode_change.
+        entry_mode = getattr(self, "_entry_mode", "MTF Sentiment Crossover")
 
         s_date = self.get_selected_date()
         try:
@@ -288,29 +290,37 @@ class ChartingMixin:
             stf_scores = df["STF_Score"].values if "STF_Score" in df.columns else np.zeros(n)
 
             # ── One-shot signal firing ────────────────────────────────────────────
-            bull_signals    = np.zeros(n, dtype=bool)
-            bear_signals    = np.zeros(n, dtype=bool)
-            bull_can_fire   = True
-            bear_can_fire   = True
-            trade_state     = "NONE"     # "NONE" / "IN_BULL" / "IN_BEAR"
+            # Mirror the canonical engine logic in
+            # strategy_backtest._detect_signals: re-arm the can-fire flag the
+            # instant the *raw* score reaches the opposite ∓threshold band,
+            # BEFORE the fire check, with no position-state guard.
+            #
+            # The previous version gated the re-arm on `trade_state != IN_BULL`,
+            # which skipped the re-arm on the very candle the score flipped out
+            # of the bull band into bear. A rapid bear→bull flip across 1–2
+            # candles therefore never re-armed the bull, so the second entry was
+            # silently dropped and the chart kept showing the stale direction.
+            # It also re-armed at 0 instead of ∓threshold, diverging from the
+            # strategy backtest. Both are fixed by replaying the canonical loop.
+            bull_signals = np.zeros(n, dtype=bool)
+            bear_signals = np.zeros(n, dtype=bool)
+            can_bull = can_bear = False
 
             for i in range(n):
-                if mtf_scores[i] <= 0 and trade_state != "IN_BULL":
-                    bull_can_fire = True
-                if mtf_scores[i] >= 0 and trade_state != "IN_BEAR":
-                    bear_can_fire = True
+                v = float(mtf_scores[i])
 
-                w_bull = bool(wants_bull_arr[i])
-                w_bear = bool(wants_bear_arr[i])
+                # Re-arm on the raw score (smoothing must not affect arming).
+                if v <= -threshold:
+                    can_bull = True
+                if v >= threshold:
+                    can_bear = True
 
-                if w_bull and bull_can_fire:
+                if bool(wants_bull_arr[i]) and can_bull:
                     bull_signals[i] = True
-                    bull_can_fire   = False
-                    trade_state     = "IN_BULL"
-                elif w_bear and bear_can_fire:
+                    can_bull = False
+                elif bool(wants_bear_arr[i]) and can_bear:
                     bear_signals[i] = True
-                    bear_can_fire   = False
-                    trade_state     = "IN_BEAR"
+                    can_bear = False
 
             df["Bull_Signal"] = bull_signals
             df["Bear_Signal"] = bear_signals
