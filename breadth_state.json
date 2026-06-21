@@ -3,5 +3,13 @@
   "indicator": "Strategy Breadth",
   "sb_strategy": "Stocks SMA",
   "sb_index": "S&P 500",
-  "sb_tf": "D"
+  "sb_tf": "D",
+  "srs_custom_etfs": [],
+  "srs_unchecked": [],
+  "srs_tf1": "1wk",
+  "srs_tf2": "1d",
+  "srs_start1": "2010-01-01",
+  "srs_start2": "2020-01-01",
+  "srs_ma1": "42",
+  "srs_ma2": "42"
 }

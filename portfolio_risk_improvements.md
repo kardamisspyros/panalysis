@@ -276,3 +276,56 @@ annotations (CLAUDE.md Hard Rule 3). No bare `except`.
 3. **PR-C (Tier 1.1 + 1.2):** scenario engine + contribution to risk.
 4. **PR-D (Tier 2):** grouped view, DTE coloring + table Greeks, risk limits.
 5. **PR-E (Tier 3 + 3.10):** weighting/beta/VaR cleanups + Volatility tab re-wire.
+
+---
+
+## Tier 4 (FUTURE / BACKLOG — not in the 2026-06-19 approved scope)
+
+### 4.1 AI Narrative & Sentiment Layer (DeepSeek)
+
+> Logged 2026-06-20 from a design discussion. **Read-only LLM commentary** over
+> the already-computed risk numbers — NOT a new calculation engine, NOT wired into
+> any execution/risk-gate decision. Decision: build the "explain the numbers" use
+> case; **reject** the "LLM assembles the UI components" idea (see 4.2).
+
+- **Files:** new `analytics/portfolio_narrator.py` (async DeepSeek client),
+  `ui/tabs/portfolio_risk_tab.py` (new "AI Analysis" sub-tab + optional question
+  input). Reuse the existing DeepSeek client/key from `supervisor/` — do not
+  stand up a second integration.
+- **Change:**
+  - Serialize the current `RiskReport` (+ history/IV report) into a compact JSON
+    payload: `var_95_1day`, `sharpe_ratio`, `sortino_ratio`, `max_drawdown`,
+    `beta_weighted_delta`, `sector_weights`, `risk_contributions`, portfolio
+    Greeks (net Δ/Θ/V/Γ), correlation summary, IV rank/percentile. **No recompute
+    — read the report the engines already produced.**
+  - Async call (Rule 2: asyncio, fire-and-forget from UI, `root.after(0, …)` to
+    deliver the result). Show a spinner → render returned markdown narrative + a
+    sentiment label (e.g. concentration risk, net directional bias, theta bleed).
+  - Optional "ask about your portfolio" input → chat-over-portfolio answered from
+    the same payload (the flexible path **instead of** dynamic UI generation).
+  - Reuse the render-on-demand / `_risk_dirty` pattern already in the section.
+- **Hard constraints:**
+  - **Fail-closed:** missing API key / network error → tab shows "AI unavailable",
+    silently skipped (same posture as the JSON bridge). Never blocks Refresh.
+  - **No hallucinated numbers:** system prompt locks the payload as ground truth —
+    "interpret only, never invent or recompute a figure." Low temperature.
+  - **One-way:** narrative output never feeds back into `risk_manager` / execution
+    or any signal. It is commentary, not a trading signal.
+  - **Privacy note:** real positions leave the machine to DeepSeek's servers —
+    flag this in the UI / make the tab opt-in.
+- **Acceptance:** with a loaded portfolio, opening the AI tab returns a coherent
+  narrative + sentiment referencing the actual computed figures, within a few
+  seconds; with no API key the tab degrades gracefully; Refresh and all existing
+  tabs are unaffected; `pytest` suite stays green.
+- **Security review:** none of the touched files are in Hard Rule 5's list, so no
+  security-reviewer trigger — unless the DeepSeek client is later given any write
+  path, at which point re-evaluate.
+
+### 4.2 Rejected: LLM-driven UI assembly
+
+Explicitly **not** doing "tell the AI what you want and it places the components".
+Both viable routes are bad for a single-user desktop tool: (a) LLM emits ctk code
+that gets `exec()`-ed — brittle + security risk; (b) a constrained component
+registry the LLM selects from — large build to replace something the developer
+does directly in minutes. The flexibility the user actually wants is delivered by
+the chat-over-portfolio input in 4.1, with zero layout regeneration.

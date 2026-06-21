@@ -465,6 +465,29 @@ class IndicatorFactory:
                     bench_ret = bench / bench.shift(n)
                     df[col_name] = (stock_ret / bench_ret).astype(float)
 
+        # ── RS_Ratio_MA — price ratio vs benchmark, signal driven by SMA ────────
+        # ratio(t) = Close_t / BenchClose_t
+        # ma(t)    = SMA(ratio, n)
+        # output   = +1 if ratio > ma (bullish), -1 if ratio < ma (bearish), 0 equal
+        # Bench_Close must be injected upstream (see quant/relative_strength.py).
+        elif indicator_name == "RS_Ratio_MA":
+            params   = _parse_params(param_str, [42])
+            n        = int(params[0])
+            col_name = f"RS_Ratio_MA_{n}"
+
+            if col_name not in df.columns:
+                if "Bench_Close" not in df.columns:
+                    logger.warning(
+                        "RS_Ratio_MA: no Bench_Close column — benchmark "
+                        "unavailable; column will be NaN.")
+                    df[col_name] = np.nan
+                else:
+                    bench = df["Bench_Close"].replace(0, np.nan)
+                    ratio = df["Close"] / bench
+                    ma    = ratio.rolling(window=n).mean()
+                    df[col_name] = np.where(ratio > ma,  1,
+                                   np.where(ratio < ma, -1, 0)).astype(float)
+
         # ── Trinity_RRS — ATR-normalised relative momentum vs benchmark ─────────
         # Formula: (myMom - benchMom) / avg(myATR, benchATR) * mult
         # where myMom = close - close[len]  (absolute price change, not %)

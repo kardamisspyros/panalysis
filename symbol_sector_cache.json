@@ -516,5 +516,9 @@
   "TRI": "Industrials",
   "ZS": "Technology",
   "ALWN.AT": "Consumer Cyclical",
-  "KTOS": "Industrials"
+  "KTOS": "Industrials",
+  "CRWV": "Technology",
+  "NBIS": "Communication Services",
+  "SERV": "Industrials",
+  "FLEX": "Technology"
 }

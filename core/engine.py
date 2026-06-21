@@ -401,8 +401,6 @@ class BotEngineMixin:
     def check_loop(self):
         if self.is_live:
             self.run_waterfall_threaded()
-            if getattr(self, "lt_auto_var", None) and self.lt_auto_var.get() == 1:
-                self.refresh_live_positions()
             self._loop_after_id = self.after(10000, self.check_loop)
 
     def _fire_live_signal(
@@ -496,12 +494,6 @@ class BotEngineMixin:
                             signal, asset, result.action, sl_price, tp_price,
                             result.reason)
 
-                # Route EngineResult to the Live Trading UI console (thread-safe).
-                # push_signal_result is added by LiveTradingApp; no-op on plain QuantBotApp.
-                _push = getattr(self, "push_signal_result", None)
-                if _push is not None:
-                    self.after(0, _push, result)
-
                 notifier = getattr(self, "notifier", None)
                 if notifier and result.action in ("opened", "reversed"):
                     parts = []
@@ -594,7 +586,7 @@ class BotEngineMixin:
         All other indicators pass straight through unchanged.
         ``cache`` is reused to avoid refetching the same benchmark per rule/asset.
         """
-        if ind_name in ("RSR_Rolling", "Trinity_RRS"):
+        if ind_name in ("RSR_Rolling", "Trinity_RRS", "RS_Ratio_MA"):
             df = _rsr.attach_benchmark(
                 df, symbol, interval, self.bridge.get_prices, cache)
         return IndicatorFactory.add_indicators(df, ind_name, params, source)
@@ -1914,145 +1906,6 @@ class BotEngineMixin:
     # ─────────────────────────────────────────────────────────────────────────
     # Strategy Backtest
     # ─────────────────────────────────────────────────────────────────────────
-
-    def fetch_live_trades(self):
-        """Closed-trade history requires a connected broker — none is configured.
-
-        The Bybit data source was removed in the equity migration; a future
-        broker client can re-populate this tab through the same `_lt_populate`
-        path.
-        """
-        self.lt_summary_lbl.configure(
-            text="Δεν υπάρχει συνδεδεμένος broker — το ιστορικό trades δεν είναι διαθέσιμο.",
-            text_color="#888888")
-        self._lt_populate(None)
-        self.update_status("Live Trades: no broker connected.")
-
-    def refresh_live_positions(self):
-        """Refresh the Live Trades → Open Positions section (paper mode only).
-
-        Live-broker positions require a connected broker; none is configured
-        after the equity migration, so the non-paper path shows an empty table.
-        """
-        from datetime import datetime as _dt
-        symbol = None
-        try:
-            symbol = self.lt_symbol_entry.get().strip().upper() or None
-        except Exception:
-            pass
-
-        # Read taker fee from Strategy BT field (main thread) — default 0.055%
-        try:
-            taker_fee = float(self.sbt_taker_fee_entry.get())
-            if taker_fee <= 0:
-                taker_fee = 0.055
-        except Exception:
-            taker_fee = 0.055
-
-        def _worker():
-            import pandas as _pd
-
-            paper_client = getattr(self, "_trade_client", None)
-            is_paper     = getattr(self, "_paper_mode", False) and paper_client is not None
-
-            if is_paper:
-                result    = run_sync(paper_client.get_positions(symbol=symbol))
-                positions = result.positions if result.success else []
-                if not positions:
-                    df = _pd.DataFrame()
-                else:
-                    rows = []
-                    for p in positions:
-                        qty       = p.size
-                        entry     = p.avg_price
-                        lev       = max(float(p.leverage), 1.0)
-                        upnl      = p.unrealised_pnl
-                        size_usdt = round(qty * entry, 2)
-                        margin    = round(size_usdt / lev, 2)
-                        # Derive mark from upnl: Buy→mark=entry+upnl/qty, Sell→entry-upnl/qty
-                        mark = (entry + upnl / qty) if p.side == "Buy" else (entry - upnl / qty)
-                        margin_safe = margin if margin != 0 else float("nan")
-                        rows.append({
-                            "symbol":         p.symbol,
-                            "direction":      "LONG" if p.side == "Buy" else "SHORT",
-                            "leverage":       int(lev),
-                            "size_usdt":      size_usdt,
-                            "margin":         margin,
-                            "entry_price":    entry,
-                            "mark_price":     round(mark, 4),
-                            "unrealized_pnl": round(upnl, 4),
-                            "pnl_pct":        round(upnl / margin_safe * 100, 3) if margin != 0 else 0.0,
-                            "tp_price":       p.tp_price or 0.0,
-                            "sl_price":       p.sl_price or 0.0,
-                            "liq_price":      p.liq_price,
-                        })
-                    df = _pd.DataFrame(rows)
-            else:
-                # No broker connected — live positions unavailable.
-                df = _pd.DataFrame()
-
-            if df is not None and not df.empty:
-                # Round-trip fee = 2 × taker_fee% × notional (entry + exit)
-                fee_usdt = 2.0 * (taker_fee / 100.0) * df["size_usdt"]
-                df["net_if_closed"]     = (df["unrealized_pnl"] - fee_usdt).round(4)
-                margin_safe             = df["margin"].replace(0, float("nan"))
-                df["net_if_closed_pct"] = (df["net_if_closed"] / margin_safe * 100).round(3)
-
-            self.after(0, _done, df)
-
-        def _done(df):
-            self._lt_populate_positions(df)
-            now = _dt.now().strftime("%H:%M:%S")
-            try:
-                self.lt_pos_updated_lbl.configure(
-                    text=f"Ανανεώθηκε: {now}  (fee est. {taker_fee:.3f}%)")
-            except Exception:
-                pass
-
-            if df is not None and not df.empty:
-                total_gross  = round(float(df["unrealized_pnl"].sum()), 2)
-                total_net    = round(float(df["net_if_closed"].sum()), 2)
-                total_margin = round(float(df["margin"].sum()), 2)
-                n            = len(df)
-                col = "#28a745" if total_net >= 0 else "#dc3545"
-                try:
-                    self.lt_pos_summary_lbl.configure(
-                        text=(f"Ανοιχτές: {n}  |  "
-                              f"Gross PnL: {total_gross:+.2f} USDT  |  "
-                              f"Net (αν κλείσουν τώρα): {total_net:+.2f} USDT  |  "
-                              f"Margin at risk: {total_margin:.2f} USDT"),
-                        text_color=col)
-                except Exception:
-                    pass
-            else:
-                try:
-                    self.lt_pos_summary_lbl.configure(
-                        text="Καμία ανοιχτή θέση.", text_color="#888888")
-                except Exception:
-                    pass
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def export_live_trades_csv(self):
-        """Export the currently loaded live trades to a CSV file."""
-        import tkinter.filedialog as fd
-        import pandas as pd
-
-        df = getattr(self, "_lt_last_df", None)
-        if df is None or df.empty:
-            self.update_status("Live Trades: τίποτα να εξαχθεί — κάνε Refresh πρώτα.")
-            return
-
-        path = fd.asksaveasfilename(
-            defaultextension=".csv",
-            filetypes=[("CSV", "*.csv")],
-            initialfile="live_trades.csv",
-            title="Αποθήκευση Live Trades")
-        if not path:
-            return
-
-        df.to_csv(path, index=False, encoding="utf-8-sig")
-        self.update_status(f"Live Trades: εξήχθησαν {len(df)} trades → {path}")
 
     def run_strategy_backtest_threaded(self):
         """Start a strategy backtest in a background thread."""

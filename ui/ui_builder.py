@@ -25,7 +25,7 @@ def _list_strategies() -> list:
         if not any(f.stem.startswith(p) for p in _SYS_PREFIXES)
     )
 
-_IND_VALUES = ["RSI", "RSI_Bounce", "SMA_Direction", "EMA_Direction", "EMA", "SMA2_Align", "SMA3_Align", "EMA2_Align", "EMA_SMA_Align", "RSR_Rolling", "Trinity_RRS", "MACD", "MACD_Hist", "CCI",
+_IND_VALUES = ["RSI", "RSI_Bounce", "SMA_Direction", "EMA_Direction", "EMA", "SMA2_Align", "SMA3_Align", "EMA2_Align", "EMA_SMA_Align", "RSR_Rolling", "Trinity_RRS", "RS_Ratio_MA", "MACD", "MACD_Hist", "CCI",
                "PSAR_Trend", "ADX", "ADX_Surge", "ADX_Drop", "TrendStrength",
                "DI_plus", "DI_minus", "DI_Diff", "DI_Diff_MA",
                "Aroon_Up", "Aroon_Down", "Aroon_Diff",
@@ -45,6 +45,7 @@ _IND_DEFAULT_PARAMS: dict[str, str] = {
     "EMA_SMA_Align":"20,50",
     "RSR_Rolling":  "20",
     "Trinity_RRS":  "14,1.0",
+    "RS_Ratio_MA":  "42",
     "MACD":         "12,26,9",
     "MACD_Hist":    "12,26,9",
     "CCI":          "20",
@@ -1146,7 +1147,6 @@ class UIBuilderMixin:
         self.tab_rules        = self.tabview.add("📝 Strategy Builder")
         self.tab_strategy_bt  = self.tabview.add("🔬 Strategy BT")
         self.tab_history      = self.tabview.add("📋 Signal History")
-        self.tab_live_trades  = self.tabview.add("📒 Live Trades")
         self.tab_scanner      = self.tabview.add("🔍 Scanner")
         self.tab_pnf          = self.tabview.add("📈 P&F Chart")
         self.tab_risk_metrics = self.tabview.add("📉 Risk Metrics")
@@ -1166,7 +1166,6 @@ class UIBuilderMixin:
         self._lazy_tab_builders = {
             "🔬 Strategy BT":    self._build_strategy_bt_tab,
             "📋 Signal History":  self._build_history_tab,
-            "📒 Live Trades":     self._build_live_trades_tab,
             "🔍 Scanner":         self._build_scanner_tab,
             "📈 P&F Chart":       self._build_pnf_tab,
             "📉 Risk Metrics":    self._build_risk_metrics_tab,
@@ -1275,6 +1274,15 @@ class UIBuilderMixin:
         if "🔬 Strategy BT" not in getattr(self, "_built_lazy_tabs", ()):
             return
         self._sync_asset_menu(self.sbt_asset_menu, self.sbt_asset_var)
+
+    def _on_entry_mode_change(self, value):
+        """Mirror the lazy-built entry-mode menu into canonical instance state.
+
+        entry_mode_menu lives in the lazily-built Strategy BT tab, so save/load
+        read this attribute instead of the widget to stay correct even when the
+        tab has never been opened.
+        """
+        self._entry_mode = value
 
     def _sync_asset_menu(self, menu, var):
         assets = self.get_asset_list()
@@ -1863,8 +1871,11 @@ class UIBuilderMixin:
                      text_color=_T2).grid(row=1, column=0, padx=(10, 2), pady=(0, 8), sticky="e")
         self.entry_mode_menu = ctk.CTkOptionMenu(
             eem, values=["MTF Sentiment Crossover", "100% Consensus"],
-            width=200, **_om())
-        self.entry_mode_menu.set("MTF Sentiment Crossover")
+            width=200, command=self._on_entry_mode_change, **_om())
+        # Reflect the canonical value (load_strategy may have set it before this
+        # lazily-built tab existed).
+        self.entry_mode_menu.set(
+            getattr(self, "_entry_mode", "MTF Sentiment Crossover"))
         self.entry_mode_menu.grid(row=1, column=1, columnspan=2, padx=(0, 16), pady=(0, 8), sticky="w")
 
         # Direction Filter
@@ -2085,116 +2096,6 @@ class UIBuilderMixin:
             self.sbt_stats_frame, text="Run a backtest to see results.",
             font=("Arial", 11), text_color=_T3)
         self.sbt_stats_lbl.pack(pady=6, padx=10, anchor="w")
-
-    # ── Tab: Live Trades ───────────────────────────────────────────────────────
-    def _build_live_trades_tab(self):
-        tab = self.tab_live_trades
-
-        # ── Control bar ───────────────────────────────────────────────────────
-        ctrl = ctk.CTkFrame(tab, fg_color=_BG2, corner_radius=8)
-        ctrl.pack(fill="x", padx=10, pady=(8, 4))
-        ctk.CTkLabel(ctrl, text="Σύμβολο (κενό=όλα):", font=("Arial", 10),
-                     text_color=_T2).grid(row=0, column=0, padx=(10,2), pady=8, sticky="e")
-        self.lt_symbol_entry = ctk.CTkEntry(ctrl, width=110, **_en())
-        self.lt_symbol_entry.grid(row=0, column=1, padx=(0,10), pady=8)
-        ctk.CTkLabel(ctrl, text="Limit ιστορικό:", font=("Arial", 10),
-                     text_color=_T2).grid(row=0, column=2, padx=(0,2), pady=8, sticky="e")
-        self.lt_limit_entry = ctk.CTkEntry(ctrl, width=60, **_en())
-        self.lt_limit_entry.insert(0, "200")
-        self.lt_limit_entry.grid(row=0, column=3, padx=(0,10), pady=8)
-        ctk.CTkButton(ctrl, text="↻ Θέσεις", width=100, **_btn(),
-                      command=self.refresh_live_positions
-                      ).grid(row=0, column=4, padx=(0,6), pady=8)
-        ctk.CTkButton(ctrl, text="↻ Ιστορικό", width=110, **_btn(),
-                      command=self.fetch_live_trades
-                      ).grid(row=0, column=5, padx=(0,6), pady=8)
-        ctk.CTkButton(ctrl, text="⬇ Export CSV", width=115, **_btn(),
-                      command=self.export_live_trades_csv
-                      ).grid(row=0, column=6, padx=(0,12), pady=8)
-        self.lt_auto_var = ctk.IntVar(value=1)
-        ctk.CTkCheckBox(ctrl, text="Auto-refresh (live)", variable=self.lt_auto_var,
-                        font=("Arial", 10), fg_color=_GRN, hover_color=_GRN2,
-                        text_color=_T1).grid(row=0, column=7, padx=(0,12), pady=8, sticky="w")
-
-        # ── Open Positions section ────────────────────────────────────────────
-        pos_hdr = ctk.CTkFrame(tab, fg_color=_BG2, corner_radius=6)
-        pos_hdr.pack(fill="x", padx=10, pady=(4, 0))
-        ctk.CTkLabel(pos_hdr, text="📍  ΑΝΟΙΧΤΕΣ ΘΕΣΕΙΣ",
-                     font=("Arial", 11, "bold"), text_color=_GRN).pack(
-            side="left", padx=10, pady=4)
-        self.lt_close_pos_btn = ctk.CTkButton(
-            pos_hdr, text="🔴 Κλείσε Επιλεγμένη",
-            width=155, height=26, corner_radius=5,
-            fg_color=_RED, hover_color=_RED2,
-            text_color="#ffffff", font=("Arial", 9, "bold"),
-            command=self._close_lt_position)
-        self.lt_close_pos_btn.pack(side="left", padx=(6, 0), pady=4)
-        self.lt_pos_updated_lbl = ctk.CTkLabel(
-            pos_hdr, text="—  πάτα ↻ Θέσεις ή ενεργοποίησε Live",
-            font=("Arial", 10), text_color=_T3)
-        self.lt_pos_updated_lbl.pack(side="right", padx=10, pady=4)
-
-        self.lt_pos_summary_lbl = ctk.CTkLabel(
-            tab, text="", font=("Arial", 10), text_color=_T3)
-        self.lt_pos_summary_lbl.pack(anchor="w", padx=14, pady=(2, 0))
-
-        _pos_frame = ctk.CTkFrame(tab, fg_color=_BG2, corner_radius=6)
-        _pos_frame.pack(fill="x", padx=10, pady=(2, 6))
-
-        pos_cols = ("#", "Asset", "Dir", "Lev", "Margin",
-                    "Entry", "Mark", "Gross PnL", "Gross %",
-                    "Net (est.)", "Net %", "TP", "SL")
-        self.lt_pos_tree = ttk.Treeview(
-            _pos_frame, columns=pos_cols, show="headings",
-            style="Dark.Treeview", selectmode="browse", height=4)
-        for col, w in zip(pos_cols, (30, 95, 55, 45, 88, 88, 90, 85, 62, 90, 62, 82, 82)):
-            self.lt_pos_tree.heading(col, text=col)
-            self.lt_pos_tree.column(col, width=w, anchor="w", minwidth=30)
-        self.lt_pos_tree.tag_configure("profit",  background="#e8f5e9")
-        self.lt_pos_tree.tag_configure("loss",    background="#ffebee")
-        self.lt_pos_tree.tag_configure("neutral", background="#f5f5f5")
-        self.lt_pos_tree.tag_configure("empty",   background="#f5f5f5")
-        _pos_sb = ttk.Scrollbar(_pos_frame, orient="vertical",
-                                command=self.lt_pos_tree.yview)
-        self.lt_pos_tree.configure(yscrollcommand=_pos_sb.set)
-        _pos_sb.pack(side="right", fill="y")
-        self.lt_pos_tree.pack(fill="x", padx=2, pady=2)
-
-        # ── Closed Trades section ─────────────────────────────────────────────
-        hist_hdr = ctk.CTkFrame(tab, fg_color=_BG2, corner_radius=6)
-        hist_hdr.pack(fill="x", padx=10, pady=(4, 0))
-        ctk.CTkLabel(hist_hdr, text="📋  ΙΣΤΟΡΙΚΟ TRADES (κλειστές θέσεις)",
-                     font=("Arial", 11, "bold"), text_color=_T2).pack(
-            side="left", padx=10, pady=4)
-
-        self.lt_summary_lbl = ctk.CTkLabel(
-            tab, text="— Πάτα ↻ Ιστορικό για φόρτωση —",
-            font=("Arial", 11), text_color=_T3)
-        self.lt_summary_lbl.pack(pady=(2, 0))
-
-        _lf = ctk.CTkFrame(tab, fg_color=_BG2, corner_radius=6)
-        _lf.pack(fill="both", expand=True, padx=10, pady=(4, 8))
-
-        lt_cols = ("#", "Close Time", "Asset", "Dir", "Lev",
-                   "Size (USDT)", "Entry", "Exit",
-                   "Gross P&L", "Fees (est)", "Net P&L", "Net P&L %")
-        self.lt_tree = ttk.Treeview(
-            _lf, columns=lt_cols, show="headings",
-            style="Dark.Treeview", selectmode="browse")
-        for col, w in zip(lt_cols, (30, 140, 100, 65, 60, 100, 95, 95, 90, 85, 90, 80)):
-            self.lt_tree.heading(
-                col, text=col,
-                command=lambda c=col: self._sort_tree(self.lt_tree, c, False))
-            self.lt_tree.column(col, width=w, anchor="w", minwidth=30)
-        self.lt_tree.tag_configure("profit", background="#e8f5e9")
-        self.lt_tree.tag_configure("loss",   background="#ffebee")
-        self.lt_tree.tag_configure("even",   background="#ffffff")
-        self.lt_tree.tag_configure("odd",    background="#f5f5f5")
-        _lt_sb = ttk.Scrollbar(_lf, orient="vertical",
-                               command=self.lt_tree.yview)
-        self.lt_tree.configure(yscrollcommand=_lt_sb.set)
-        _lt_sb.pack(side="right", fill="y")
-        self.lt_tree.pack(fill="both", expand=True, padx=2, pady=2)
 
     # ── Benchmark info bar helpers ────────────────────────────────────────────
     def _refresh_benchmark_bar(self) -> None:
@@ -2558,7 +2459,7 @@ class UIBuilderMixin:
             "stf_filter_tf1_val": self.stf_filter_tf1_val.get(),
             "stf_filter_tf2_op":  self.stf_filter_tf2_op.get(),
             "stf_filter_tf2_val": self.stf_filter_tf2_val.get(),
-            "entry_mode":       self.entry_mode_menu.get(),
+            "entry_mode":       getattr(self, "_entry_mode", "MTF Sentiment Crossover"),
             "chart_tf1":        self.chart_tf1_menu.get(),
             "chart_tf2":        self.chart_tf2_menu.get(),
             "assets":           self.asset_entry.get(),
@@ -2633,8 +2534,11 @@ class UIBuilderMixin:
             self.stf_filter_tf2_op.set(_set(meta.get("stf_filter_tf2_op"),  ">"))
             self.stf_filter_tf2_val.delete(0, "end")
             self.stf_filter_tf2_val.insert(0, _set(meta.get("stf_filter_tf2_val"), "75"))
-            self.entry_mode_menu.set(
-                _set(meta.get("entry_mode"), "MTF Sentiment Crossover"))
+            # entry_mode_menu lives in the lazily-built Strategy BT tab; store
+            # the canonical value and only touch the widget if it exists yet.
+            self._entry_mode = _set(meta.get("entry_mode"), "MTF Sentiment Crossover")
+            if "🔬 Strategy BT" in getattr(self, "_built_lazy_tabs", ()):
+                self.entry_mode_menu.set(self._entry_mode)
             if meta.get("chart_tf1"):
                 self.chart_tf1_menu.set(meta["chart_tf1"])
             if meta.get("chart_tf2"):
@@ -2744,130 +2648,6 @@ class UIBuilderMixin:
             self.signal_logger.clear()
             self.refresh_history()
             self.update_status("🗑 Signal history cleared.")
-
-    # ── Treeview populate methods ──────────────────────────────────────────────
-    def _lt_populate_positions(self, pos_df):
-        """Fill the Open Positions treeview (top section of Live Trades tab)."""
-        for item in self.lt_pos_tree.get_children():
-            self.lt_pos_tree.delete(item)
-
-        if pos_df is None or pos_df.empty:
-            self.lt_pos_tree.insert("", "end",
-                values=("—", "Δεν υπάρχουν ανοιχτές θέσεις.",
-                        "", "", "", "", "", "", "", "", "", "", ""),
-                tags=("empty",))
-            return
-
-        for i, p in enumerate(pos_df.to_dict("records")):
-            gross_pnl = p["unrealized_pnl"]
-            gross_pct = p["pnl_pct"]
-            net_pnl   = p.get("net_if_closed")     # None if fee unknown
-            net_pct   = p.get("net_if_closed_pct")
-
-            # Color by net P&L when available, else by gross
-            ref = net_pnl if net_pnl is not None else gross_pnl
-            tag = "profit" if ref > 0 else "loss" if ref < 0 else "neutral"
-
-            tp_str  = f"{p['tp_price']:,.4f}" if p.get("tp_price", 0) else "—"
-            sl_str  = f"{p['sl_price']:,.4f}" if p.get("sl_price", 0) else "—"
-            net_str = f"{net_pnl:+.4f}" if net_pnl is not None else "—"
-            npt_str = f"{net_pct:+.2f}%" if net_pct is not None else "—"
-
-            self.lt_pos_tree.insert("", "end",
-                values=(
-                    i + 1,
-                    str(p["symbol"]),
-                    p["direction"],
-                    f"{p['leverage']}x",
-                    f"{p['margin']:,.2f}",
-                    f"{p['entry_price']:,.4f}",
-                    f"{p['mark_price']:,.4f}",
-                    f"{gross_pnl:+.4f}",
-                    f"{gross_pct:+.2f}%",
-                    net_str,
-                    npt_str,
-                    tp_str,
-                    sl_str,
-                ),
-                tags=(tag,))
-
-    def _close_lt_position(self):
-        """Close the position selected in the Live Trades open-positions tree."""
-        sel = self.lt_pos_tree.selection()
-        if not sel:
-            self.update_status("⚠️ Επιλέξτε θέση πρώτα (κλικ σε γραμμή)")
-            return
-        vals = self.lt_pos_tree.item(sel[0], "values")
-        # columns: ("#", "Asset", "Dir", ...)
-        if not vals or len(vals) < 2:
-            return
-        symbol = str(vals[1]).strip()
-        if not symbol:
-            return
-
-        engine = getattr(self, "_exec_engine", None)
-        if engine is None:
-            self.update_status("⚠️ Trading δεν είναι ενεργοποιημένο")
-            return
-
-        self.lt_close_pos_btn.configure(state="disabled", text="⏳ Κλείσιμο…")
-
-        def _worker():
-            try:
-                result = engine.close(symbol, source="manual:lt")
-            except Exception as exc:
-                logger.error("_close_lt_position %s: %s", symbol, exc)
-                result = None
-            self.after(0, _done, result)
-
-        def _done(result):
-            self.lt_close_pos_btn.configure(
-                state="normal", text="🔴 Κλείσε Επιλεγμένη")
-            if result is None:
-                return
-            _push = getattr(self, "push_signal_result", None)
-            if _push is not None:
-                _push(result)
-            self.refresh_live_positions()
-
-        import threading as _th
-        _th.Thread(target=_worker, daemon=True).start()
-
-    def _lt_populate(self, trades_df):
-        """Fill the closed Trades history table (Treeview)."""
-        for item in self.lt_tree.get_children():
-            self.lt_tree.delete(item)
-
-        if trades_df is None or trades_df.empty:
-            return
-
-        for i, t in enumerate(trades_df.to_dict("records")):
-            net   = t["net_pnl"]
-            gross = t["gross_pnl"]
-            pct   = t["net_pnl_pct"]
-            fees  = t["fees_est"]
-
-            close_str = (t["close_time"].strftime("%Y-%m-%d %H:%M")
-                         if hasattr(t["close_time"], "strftime")
-                         else str(t["close_time"])[:16])
-
-            tag = "profit" if net >= 0 else "loss"
-            self.lt_tree.insert("", "end",
-                values=(
-                    i + 1,
-                    close_str,
-                    str(t["symbol"]),
-                    t["direction"],
-                    f"{t['leverage']}x",
-                    f"{t['size_usdt']:,.2f}",
-                    f"{t['entry_price']:,.4f}",
-                    f"{t['exit_price']:,.4f}",
-                    f"{gross:+.3f}",
-                    f"{-fees:+.3f}",
-                    f"{net:+.3f}",
-                    f"{pct:+.2f}%",
-                ),
-                tags=(tag,))
 
     # ── Tab: Scanner ──────────────────────────────────────────────────────────
     def _build_scanner_tab(self):

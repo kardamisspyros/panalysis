@@ -34,7 +34,7 @@ from breadth_analyzer import (
     calc_mcclellan,
     calc_nhnl,
     calc_relative_strength,
-    calc_volume_ratio,
+    calc_sector_rs_scan,
     fetch_nyse_breadth,
     get_index_proxy,
     get_index_universe,
@@ -44,7 +44,9 @@ from breadth_analyzer import (
 logger = logging.getLogger("QuantBot.BreadthUI")
 
 from app_paths import PROJECT_ROOT, STRATEGIES_DIR
-_STATE_PATH: Path = PROJECT_ROOT / "breadth_state.json"
+_STATE_PATH:        Path = PROJECT_ROOT / "breadth_state.json"
+_SECTOR_ETF_PATH:   Path = PROJECT_ROOT / "sector_etf_map.json"
+_SRS_PRESETS_PATH:  Path = PROJECT_ROOT / "srs_presets.json"
 _STRAT_DIR: Path = STRATEGIES_DIR
 
 # Mirror ui_builder._list_strategies: hide system/non-strategy JSON files.
@@ -67,10 +69,76 @@ _INDICATORS = [
     "McClellan Osc",
     "Summation Index",
     "NH/NL Index",
-    "Volume Ratio",
     "Relative Strength",
+    "Sector RS Scan",
     "Strategy Breadth",
 ]
+
+
+def _load_sector_etf_defaults() -> tuple[list[str], dict[str, str]]:
+    """Return (etf_list, etf_to_sector) from sector_etf_map.json.
+
+    etf_list     : ordered list of ETF tickers (values in the JSON, no _fallback)
+    etf_to_sector: reverse map  ETF → sector name
+    """
+    try:
+        raw: dict = json.loads(_SECTOR_ETF_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        raw = {}
+    etf_to_sector: dict[str, str] = {}
+    order: list[str] = []
+    for sector, etf in raw.items():
+        if sector.startswith("_"):
+            continue
+        ticker = str(etf).upper()
+        etf_to_sector[ticker] = sector
+        if ticker not in order:
+            order.append(ticker)
+    return order, etf_to_sector
+
+def _merge_srs_results(res_tf1: list, res_tf2: list) -> list:
+    """Merge two per-TF scan results into a unified list sorted by signal strength.
+
+    Each output row: {ticker, sector, tf1: dict|None, tf2: dict|None}
+
+    Sort order:
+        0  Bull + Bull  (sorted by tf1 streak desc)
+        1  Bull + only-tf1
+        2  Bull + Bear
+        3  Bear + Bull
+        4  Bear + only-tf1
+        5  Bear + Bear  (sorted by tf1 streak desc)
+    """
+    by_ticker: dict = {}
+    for r in res_tf1:
+        t = r["ticker"]
+        by_ticker[t] = {"ticker": t, "sector": r["sector"], "tf1": r, "tf2": None}
+    for r in res_tf2:
+        t = r["ticker"]
+        if t in by_ticker:
+            by_ticker[t]["tf2"] = r
+        else:
+            by_ticker[t] = {"ticker": t, "sector": r["sector"],
+                            "tf1": None, "tf2": r}
+
+    def _key(row: dict) -> tuple:
+        d1 = row["tf1"]
+        d2 = row["tf2"]
+        a1 = d1["above"] if d1 else None
+        a2 = d2["above"] if d2 else None
+        s1 = d1["streak"] if d1 else 0
+        s2 = d2["streak"] if d2 else 0
+        if   a1 is True  and a2 is True:  pri = 0
+        elif a1 is True  and a2 is None:  pri = 1
+        elif a1 is True  and a2 is False: pri = 2
+        elif a1 is False and a2 is True:  pri = 3
+        elif a1 is None  and a2 is True:  pri = 4
+        elif a1 is False and a2 is None:  pri = 5
+        else:                              pri = 6   # Bear + Bear or None + Bear
+        return (pri, -s1, -s2)
+
+    return sorted(by_ticker.values(), key=_key)
+
 
 _DARK_BG   = "#1c1c1e"
 _DARK_AX   = "#2c2c2e"
@@ -181,15 +249,20 @@ class BreadthPanel(ctk.CTkFrame):
         self._on_close_cb = on_close
         self._app = app                             # main app (engine service layer)
 
-        self._df: Optional[object] = None           # cached DataFrame / result dict
-        self._df_kind: str         = ""             # "breadth" | "rs" | "strategy"
+        # Per-kind result cache: each function ("breadth" | "rs" | "srs" |
+        # "strategy") keeps its own last load, so switching the indicator
+        # re-renders instantly without a reload. value = {df, snapshot[, index]}.
+        self._cache: dict[str, dict] = {}
         self._breadth_index: str   = "S&P 500"      # universe of the last breadth load
-        self._snapshot: dict      = {}
         self._canvas: Optional[FigureCanvasTkAgg] = None
         self._figure: Optional[Figure]            = None
-        self._sb_container: Optional[ctk.CTkFrame] = None  # Strategy-Breadth split layout
+        self._sb_container:  Optional[ctk.CTkFrame] = None  # Strategy-Breadth split layout
+        self._srs_container: Optional[ctk.CTkFrame] = None  # Sector RS Scan table
         self._executor = ThreadPoolExecutor(max_workers=1)
         self._scan_cancelled: bool = False
+
+        # Sector RS Scan — ETF list
+        _default_etfs, self._srs_etf_to_sector = _load_sector_etf_defaults()
 
         state = self._load_state()
         self._start_date_default: str = state.get("start_date", "2015-01-01")
@@ -197,6 +270,22 @@ class BreadthPanel(ctk.CTkFrame):
         self._strat_default: str      = state.get("sb_strategy", "Stocks SMA")
         self._index_default: str      = state.get("sb_index",    INDEX_NAMES[0])
         self._tf_default: str         = state.get("sb_tf",       _SCAN_TIMEFRAMES[0])
+
+        # SRS state: custom tickers added by user + unchecked tickers + TF defaults
+        self._srs_custom_etfs: list[str] = state.get("srs_custom_etfs", [])
+        srs_unchecked: list[str]         = state.get("srs_unchecked", [])
+        self._srs_tf1_default: str        = state.get("srs_tf1",    "1wk")
+        self._srs_tf2_default: str        = state.get("srs_tf2",    "1d")
+        self._srs_start1_default: str     = state.get("srs_start1", "2010-01-01")
+        self._srs_start2_default: str     = state.get("srs_start2", "2020-01-01")
+        self._srs_ma1_default: int        = state.get("srs_ma1",    42)
+        self._srs_ma2_default: int        = state.get("srs_ma2",    42)
+        self._srs_all_etfs: list[str]    = _default_etfs + [
+            t for t in self._srs_custom_etfs if t not in _default_etfs
+        ]
+        # BooleanVar dict built after widgets are created; pre-compute set here
+        self._srs_unchecked_set: set[str] = set(srs_unchecked)
+        self._srs_etf_vars: dict[str, ctk.BooleanVar] = {}
 
         self._build_left_panel()
         self._build_right_panel()
@@ -217,12 +306,21 @@ class BreadthPanel(ctk.CTkFrame):
 
     def save_state(self) -> None:
         """Write current control values to breadth_state.json."""
+        unchecked = [t for t, v in self._srs_etf_vars.items() if not v.get()]
         state = {
-            "start_date":  self._start_entry.get().strip(),
-            "indicator":   self._indicator_var.get(),
-            "sb_strategy": self._strat_var.get(),
-            "sb_index":    self._index_var.get(),
-            "sb_tf":       self._tf_var.get(),
+            "start_date":       self._start_entry.get().strip(),
+            "indicator":        self._indicator_var.get(),
+            "sb_strategy":      self._strat_var.get(),
+            "sb_index":         self._index_var.get(),
+            "sb_tf":            self._tf_var.get(),
+            "srs_custom_etfs":  self._srs_custom_etfs,
+            "srs_unchecked":    unchecked,
+            "srs_tf1":          self._srs_tf1_var.get(),
+            "srs_tf2":          self._srs_tf2_var.get(),
+            "srs_start1":       self._srs_start1_entry.get().strip(),
+            "srs_start2":       self._srs_start2_entry.get().strip(),
+            "srs_ma1":          self._srs_ma1_entry.get().strip(),
+            "srs_ma2":          self._srs_ma2_entry.get().strip(),
         }
         with open(_STATE_PATH, "w", encoding="utf-8") as fh:
             json.dump(state, fh, indent=2)
@@ -324,8 +422,31 @@ class BreadthPanel(ctk.CTkFrame):
             self._rs_frame, width=130,
             fg_color="#ffffff", border_color="#cccccc",
             text_color="#111111", font=("Arial", 11))
-        self._sym_b_entry.grid(row=3, column=0, padx=8, pady=(0, 8), sticky="ew")
+        self._sym_b_entry.grid(row=3, column=0, padx=8, pady=(0, 4), sticky="ew")
         self._sym_b_entry.insert(0, "QQQ")
+
+        ctk.CTkLabel(self._rs_frame, text="MA Period",
+                     font=("Arial", 9), text_color="#555555"
+                     ).grid(row=4, column=0, padx=8, pady=(4, 2), sticky="w")
+        self._rs_ma_entry = ctk.CTkEntry(
+            self._rs_frame, width=130,
+            fg_color="#ffffff", border_color="#cccccc",
+            text_color="#111111", font=("Arial", 11))
+        self._rs_ma_entry.grid(row=5, column=0, padx=8, pady=(0, 4), sticky="ew")
+        self._rs_ma_entry.insert(0, "42")
+
+        ctk.CTkLabel(self._rs_frame, text="Timeframe",
+                     font=("Arial", 9), text_color="#555555"
+                     ).grid(row=6, column=0, padx=8, pady=(4, 2), sticky="w")
+        self._rs_tf_var = ctk.StringVar(value="1d")
+        self._rs_tf_menu = ctk.CTkOptionMenu(
+            self._rs_frame, variable=self._rs_tf_var,
+            values=["1d", "1wk", "1mo"],
+            fg_color="#ffffff", button_color="#1565c0",
+            button_hover_color="#1976d2", text_color="#111111",
+            dropdown_fg_color="#ffffff", dropdown_text_color="#111111",
+            font=("Arial", 11))
+        self._rs_tf_menu.grid(row=7, column=0, padx=8, pady=(0, 8), sticky="ew")
 
         # Strategy-Breadth controls frame (shown only for "Strategy Breadth")
         self._sb_frame = ctk.CTkFrame(left, fg_color="#f0fff4",
@@ -393,14 +514,290 @@ class BreadthPanel(ctk.CTkFrame):
 
         left.grid_columnconfigure(0, weight=1)
 
+    # ── Sector RS Scan helpers ─────────────────────────────────────────────────
+
+    # ── SRS Preset helpers ─────────────────────────────────────────────────────
+
+    def _srs_load_presets(self) -> dict[str, dict]:
+        try:
+            return json.loads(_SRS_PRESETS_PATH.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+
+    def _srs_save_presets(self) -> None:
+        _SRS_PRESETS_PATH.write_text(
+            json.dumps(self._srs_presets, indent=2, ensure_ascii=False),
+            encoding="utf-8")
+
+    def _srs_refresh_preset_menu(self) -> None:
+        names = list(self._srs_presets.keys())
+        opts  = ["— select —"] + names
+        self._srs_preset_menu.configure(values=opts)
+        if self._srs_preset_var.get() not in opts:
+            self._srs_preset_var.set("— select —")
+
+    def _srs_current_settings(self) -> dict:
+        try:
+            ma1 = max(1, int(self._srs_ma1_entry.get().strip()))
+        except ValueError:
+            ma1 = 42
+        try:
+            ma2 = max(1, int(self._srs_ma2_entry.get().strip()))
+        except ValueError:
+            ma2 = 42
+        return {
+            "benchmark": self._srs_bench_entry.get().strip().upper() or "SPY",
+            "tf1":       self._srs_tf1_var.get(),
+            "start1":    self._srs_start1_entry.get().strip(),
+            "ma1":       ma1,
+            "tf2":       self._srs_tf2_var.get(),
+            "start2":    self._srs_start2_entry.get().strip(),
+            "ma2":       ma2,
+        }
+
+    def _srs_apply_settings(self, s: dict) -> None:
+        self._srs_bench_entry.delete(0, "end")
+        self._srs_bench_entry.insert(0, s.get("benchmark", "SPY"))
+        self._srs_tf1_var.set(s.get("tf1", "1wk"))
+        self._srs_start1_entry.delete(0, "end")
+        self._srs_start1_entry.insert(0, s.get("start1", "2010-01-01"))
+        self._srs_ma1_entry.delete(0, "end")
+        self._srs_ma1_entry.insert(0, str(s.get("ma1", 42)))
+        self._srs_tf2_var.set(s.get("tf2", "1d"))
+        self._srs_start2_entry.delete(0, "end")
+        self._srs_start2_entry.insert(0, s.get("start2", "2020-01-01"))
+        self._srs_ma2_entry.delete(0, "end")
+        self._srs_ma2_entry.insert(0, str(s.get("ma2", 42)))
+
+    def _srs_save_preset(self) -> None:
+        name = self._srs_preset_name_entry.get().strip()
+        if not name:
+            return
+        self._srs_presets[name] = self._srs_current_settings()
+        self._srs_save_presets()
+        self._srs_refresh_preset_menu()
+        self._srs_preset_var.set(name)
+        self._srs_preset_name_entry.delete(0, "end")
+
+    def _srs_apply_preset(self, name: str) -> None:
+        if name == "— select —" or name not in self._srs_presets:
+            return
+        self._srs_apply_settings(self._srs_presets[name])
+
+    def _srs_delete_preset(self) -> None:
+        name = self._srs_preset_var.get()
+        if name == "— select —" or name not in self._srs_presets:
+            return
+        del self._srs_presets[name]
+        self._srs_save_presets()
+        self._srs_refresh_preset_menu()
+
+    # ── Panel visibility ───────────────────────────────────────────────────────
+
+    def _show_srs_controls(self) -> None:
+        """Pack the SRS controls bar above the chart frame (re-orders if needed)."""
+        self._chart_frame.pack_forget()
+        self._srs_controls.pack(fill="x")
+        self._chart_frame.pack(fill="both", expand=True)
+
+    def _srs_add_checkbox(self, ticker: str) -> None:
+        """Append a checkbox row for *ticker* to the scrollable ETF list."""
+        ticker = ticker.upper().strip()
+        if ticker in self._srs_etf_vars:
+            return
+        var = ctk.BooleanVar(value=ticker not in self._srs_unchecked_set)
+        self._srs_etf_vars[ticker] = var
+        label = self._srs_etf_to_sector.get(ticker, "")
+        display = f"{ticker}  {label}" if label else ticker
+        ctk.CTkCheckBox(
+            self._srs_list_frame,
+            text=display,
+            variable=var,
+            font=("Arial", 10),
+            text_color="#e5e5ea",
+            fg_color="#e65100",
+            hover_color="#f57c00",
+            checkmark_color="#ffffff",
+        ).pack(anchor="w", padx=4, pady=2)
+
+    def _srs_on_add(self) -> None:
+        """Add a custom ETF ticker entered by the user to the checklist."""
+        ticker = self._srs_add_entry.get().strip().upper()
+        if not ticker:
+            return
+        if ticker not in self._srs_custom_etfs:
+            self._srs_custom_etfs.append(ticker)
+            self._srs_all_etfs.append(ticker)
+        self._srs_add_checkbox(ticker)
+        self._srs_add_entry.delete(0, "end")
+
     # ── Right panel ────────────────────────────────────────────────────────────
 
     def _build_right_panel(self) -> None:
-        """Build the right side: chart area + dashboard strip."""
+        """Build the right side: SRS controls bar (hidden) + chart area + dashboard."""
         self._right = ctk.CTkFrame(self, fg_color="#1c1c1e", corner_radius=0)
         self._right.pack(side="left", fill="both", expand=True)
 
-        # Chart container (top 80 %)
+        # ── Sector RS Scan controls bar (top, shown only when SRS is active) ──
+        self._srs_controls = ctk.CTkFrame(
+            self._right, fg_color="#252528", corner_radius=0,
+            border_width=1, border_color="#3a3a3c")
+        # NOT packed yet — shown via _show_srs_controls()
+
+        _lbl  = dict(font=("Arial", 9),  text_color="#aaaaaa")
+        _lbl8 = dict(font=("Arial", 8),  text_color="#777777")
+        _lbl9b= dict(font=("Arial", 9, "bold"), text_color="#e5e5ea")
+        _ent  = dict(fg_color="#1c1c1e", border_color="#3a3a3c",
+                     text_color="#e5e5ea", font=("Arial", 11))
+        _dd   = dict(values=["1d", "1wk", "1mo"],
+                     fg_color="#1c1c1e", button_color="#e65100",
+                     button_hover_color="#f57c00", text_color="#e5e5ea",
+                     dropdown_fg_color="#2c2c2e", dropdown_text_color="#e5e5ea",
+                     font=("Arial", 11), width=80)
+
+        self._srs_controls.grid_columnconfigure((1, 2), weight=1)
+        self._srs_controls.grid_columnconfigure(3, weight=2)
+
+        # Col 0 — Benchmark
+        bench_col = ctk.CTkFrame(self._srs_controls, fg_color="transparent")
+        bench_col.grid(row=0, column=0, padx=(12, 8), pady=8, sticky="nsew")
+        ctk.CTkLabel(bench_col, text="Benchmark", **_lbl9b).pack(anchor="w")
+        self._srs_bench_entry = ctk.CTkEntry(bench_col, width=80, **_ent)
+        self._srs_bench_entry.pack(fill="x", pady=(4, 0))
+        self._srs_bench_entry.insert(0, "SPY")
+
+        # Col 1 & 2 — TF1 / TF2
+        for col, (tf_def, start_def, ma_def, label) in enumerate([
+            (self._srs_tf1_default, self._srs_start1_default,
+             self._srs_ma1_default, "Timeframe 1"),
+            (self._srs_tf2_default, self._srs_start2_default,
+             self._srs_ma2_default, "Timeframe 2"),
+        ], start=1):
+            tf_col = ctk.CTkFrame(self._srs_controls, fg_color="#1e1e21",
+                                   corner_radius=6)
+            tf_col.grid(row=0, column=col, padx=4, pady=8, sticky="nsew")
+            tf_col.grid_columnconfigure((0, 1), weight=1)
+
+            ctk.CTkLabel(tf_col, text=label, **_lbl9b).grid(
+                row=0, column=0, columnspan=2, padx=8, pady=(6, 4), sticky="w")
+
+            ctk.CTkLabel(tf_col, text="Interval", **_lbl).grid(
+                row=1, column=0, padx=8, pady=(0, 2), sticky="w")
+            ctk.CTkLabel(tf_col, text="Start", **_lbl).grid(
+                row=1, column=1, padx=(4, 8), pady=(0, 2), sticky="w")
+
+            tf_var = ctk.StringVar(value=tf_def)
+            ctk.CTkOptionMenu(tf_col, variable=tf_var, **_dd).grid(
+                row=2, column=0, padx=(8, 4), pady=(0, 4), sticky="ew")
+            start_ent = ctk.CTkEntry(tf_col, width=95, **_ent)
+            start_ent.grid(row=2, column=1, padx=(4, 8), pady=(0, 4), sticky="ew")
+            start_ent.insert(0, start_def)
+
+            ctk.CTkLabel(tf_col, text="MA Period", **_lbl).grid(
+                row=3, column=0, columnspan=2, padx=8, pady=(0, 2), sticky="w")
+            ma_ent = ctk.CTkEntry(tf_col, width=60, **_ent)
+            ma_ent.grid(row=4, column=0, columnspan=2,
+                        padx=8, pady=(0, 8), sticky="w")
+            ma_ent.insert(0, str(ma_def))
+
+            if col == 1:
+                self._srs_tf1_var      = tf_var
+                self._srs_start1_entry = start_ent
+                self._srs_ma1_entry    = ma_ent
+            else:
+                self._srs_tf2_var      = tf_var
+                self._srs_start2_entry = start_ent
+                self._srs_ma2_entry    = ma_ent
+
+        # Col 3 — ETF list + Add
+        etf_col = ctk.CTkFrame(self._srs_controls, fg_color="transparent")
+        etf_col.grid(row=0, column=3, padx=(4, 12), pady=8, sticky="nsew")
+        etf_col.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(etf_col, text="ETFs to scan", **_lbl9b).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
+
+        self._srs_list_frame = ctk.CTkScrollableFrame(
+            etf_col, fg_color="#1c1c1e", height=100,
+            scrollbar_button_color="#3a3a3c",
+            scrollbar_button_hover_color="#555555")
+        self._srs_list_frame.grid(row=1, column=0, columnspan=2,
+                                   sticky="ew", pady=(0, 4))
+        self._srs_list_frame.grid_columnconfigure(0, weight=1)
+
+        for ticker in self._srs_all_etfs:
+            self._srs_add_checkbox(ticker)
+
+        add_row = ctk.CTkFrame(etf_col, fg_color="transparent")
+        add_row.grid(row=2, column=0, columnspan=2, sticky="ew")
+        add_row.grid_columnconfigure(0, weight=1)
+        self._srs_add_entry = ctk.CTkEntry(
+            add_row, placeholder_text="ticker", **_ent)
+        self._srs_add_entry.grid(row=0, column=0, padx=(0, 4), sticky="ew")
+        ctk.CTkButton(
+            add_row, text="+ Add", width=60,
+            fg_color="#e65100", hover_color="#f57c00",
+            text_color="#ffffff", font=("Arial", 10, "bold"),
+            command=self._srs_on_add,
+        ).grid(row=0, column=1)
+
+        # ── Preset strip (row 1, spans all columns) ───────────────────────────
+        preset_strip = ctk.CTkFrame(
+            self._srs_controls, fg_color="#1a1a1d", corner_radius=0)
+        preset_strip.grid(row=1, column=0, columnspan=4,
+                          padx=0, pady=0, sticky="ew")
+        preset_strip.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(preset_strip, text="Preset:",
+                     font=("Arial", 10), text_color="#aaaaaa"
+                     ).grid(row=0, column=0, padx=(12, 6), pady=6, sticky="w")
+
+        self._srs_preset_var = ctk.StringVar(value="— select —")
+        self._srs_preset_menu = ctk.CTkOptionMenu(
+            preset_strip,
+            variable=self._srs_preset_var,
+            values=["— select —"],
+            fg_color="#2c2c2e", button_color="#3a3a3c",
+            button_hover_color="#555555", text_color="#e5e5ea",
+            dropdown_fg_color="#2c2c2e", dropdown_text_color="#e5e5ea",
+            font=("Arial", 10), width=160,
+            command=self._srs_apply_preset,
+        )
+        self._srs_preset_menu.grid(row=0, column=1, padx=(0, 6), pady=6, sticky="w")
+
+        ctk.CTkButton(
+            preset_strip, text="✕ Delete", width=70,
+            fg_color="#3a3a3c", hover_color="#5a2a2a",
+            text_color="#aaaaaa", font=("Arial", 9),
+            command=self._srs_delete_preset,
+        ).grid(row=0, column=2, padx=(0, 20), pady=6)
+
+        # separator (visual)
+        ctk.CTkFrame(preset_strip, width=1, height=22,
+                     fg_color="#3a3a3c", corner_radius=0
+                     ).grid(row=0, column=3, padx=(0, 16), pady=6)
+
+        self._srs_preset_name_entry = ctk.CTkEntry(
+            preset_strip, width=140, placeholder_text="preset name",
+            fg_color="#1c1c1e", border_color="#3a3a3c",
+            text_color="#e5e5ea", font=("Arial", 10))
+        self._srs_preset_name_entry.grid(row=0, column=4, padx=(0, 6), pady=6)
+
+        ctk.CTkButton(
+            preset_strip, text="💾 Save", width=70,
+            fg_color="#1b5e20", hover_color="#2e7d32",
+            text_color="#e5e5ea", font=("Arial", 9, "bold"),
+            command=self._srs_save_preset,
+        ).grid(row=0, column=5, padx=(0, 12), pady=6)
+
+        self._srs_presets: dict[str, dict] = self._srs_load_presets()
+        self._srs_refresh_preset_menu()
+
+        # Force CTk canvas initialisation, then hide until SRS is selected.
+        self._srs_controls.pack(fill="x")
+        self._srs_controls.pack_forget()
+
+        # ── Chart container ────────────────────────────────────────────────────
         self._chart_frame = ctk.CTkFrame(self._right, fg_color=_DARK_BG,
                                          corner_radius=0)
         self._chart_frame.pack(fill="both", expand=True, padx=0, pady=0)
@@ -462,18 +859,14 @@ class BreadthPanel(ctk.CTkFrame):
         """Map an indicator name to its data 'kind' (drives cache compatibility)."""
         if indicator == "Relative Strength":
             return "rs"
+        if indicator == "Sector RS Scan":
+            return "srs"
         if indicator == "Strategy Breadth":
             return "strategy"
         return "breadth"
 
     def _on_indicator_change(self, value: str) -> None:
-        """Show/hide the per-mode control frames; re-render only if compatible.
-
-        The three modes (breadth indicators, Relative Strength, Strategy
-        Breadth) produce incompatible cached payloads. Re-rendering a cached
-        payload across that boundary would raise, so we require a fresh Load
-        when the kind changes.
-        """
+        """Show/hide the per-mode control frames; re-render only if compatible."""
         kind = self._kind_of(value)
 
         # Toggle the contextual control frames.
@@ -481,24 +874,31 @@ class BreadthPanel(ctk.CTkFrame):
             self._rs_frame.grid()
         else:
             self._rs_frame.grid_remove()
+        if kind == "srs":
+            self._show_srs_controls()
+        else:
+            self._srs_controls.pack_forget()
         if kind == "strategy":
             self._sb_frame.grid()
         else:
             self._sb_frame.grid_remove()
-        # Index universe applies to breadth + strategy, not Relative Strength.
-        if kind == "rs":
+        # Index universe applies to breadth + strategy only.
+        if kind in ("rs", "srs"):
             self._index_frame.grid_remove()
         else:
             self._index_frame.grid()
 
-        if self._df is None:
+        # Nothing loaded yet — keep the intro placeholder, just toggle frames.
+        if not self._cache:
             return
 
-        if kind == self._df_kind:
-            self._render(self._df, self._snapshot)
+        if kind in self._cache:
+            # This function is already loaded — re-render its cached result
+            # instantly (no reload), respecting the current sub-indicator.
+            self._draw_from_cache(kind)
         else:
-            # Cached payload is the wrong kind for this indicator — prompt reload.
-            self._prompt_reload()
+            # This function hasn't been loaded yet — clear chart, prompt a load.
+            self._prompt_load()
 
     def _on_load(self) -> None:
         """
@@ -518,12 +918,21 @@ class BreadthPanel(ctk.CTkFrame):
         ind    = self._indicator_var.get()
         sym_a  = self._sym_a_entry.get().strip().upper()
         sym_b  = self._sym_b_entry.get().strip().upper()
+        try:
+            rs_ma_period = max(1, int(self._rs_ma_entry.get().strip()))
+        except ValueError:
+            rs_ma_period = 42
+        rs_interval = self._rs_tf_var.get()
         index_name = self._index_var.get()
         # Remember the universe used for this load so the chart can label it.
         self._breadth_index = index_name
 
         if ind == "Strategy Breadth":
             self._start_strategy_scan()
+            return
+
+        if ind == "Sector RS Scan":
+            self._start_sector_rs_scan(start, end)
             return
 
         # Indeterminate spinner for the (single-shot) breadth / RS downloads.
@@ -534,13 +943,14 @@ class BreadthPanel(ctk.CTkFrame):
         def _worker() -> None:
             try:
                 if ind == "Relative Strength":
-                    df = calc_relative_strength(sym_a, sym_b, start, end)
+                    df = calc_relative_strength(sym_a, sym_b, start, end,
+                                                ma_period=rs_ma_period,
+                                                interval=rs_interval)
                     self.after(0, self._render, df, {})
                 else:
                     df = fetch_nyse_breadth(start, end, index_name)
                     df = calc_mcclellan(df)
                     df = calc_nhnl(df)
-                    df = calc_volume_ratio(df)
                     # Drop the pre-start seeding buffer now that the EMA /
                     # cumulative columns have been warmed up across it.
                     df = df.loc[start:]
@@ -551,6 +961,63 @@ class BreadthPanel(ctk.CTkFrame):
             except Exception as exc:
                 self.after(0, self._show_error,
                            f"Unexpected error: {type(exc).__name__}: {exc}")
+            finally:
+                self.after(0, self._finish_load)
+
+        self._executor.submit(_worker)
+
+    def _start_sector_rs_scan(self, _unused_start: str, _unused_end: str) -> None:
+        """Run two TF scans in parallel, merge by ticker, render combined table."""
+        checked = [t for t, v in self._srs_etf_vars.items() if v.get()]
+        if not checked:
+            self._show_error("No ETFs selected — check at least one.")
+            self._finish_load()
+            return
+
+        benchmark = self._srs_bench_entry.get().strip().upper() or "SPY"
+        try:
+            ma1 = max(1, int(self._srs_ma1_entry.get().strip()))
+        except ValueError:
+            ma1 = 42
+        try:
+            ma2 = max(1, int(self._srs_ma2_entry.get().strip()))
+        except ValueError:
+            ma2 = 42
+        tf1    = self._srs_tf1_var.get()
+        tf2    = self._srs_tf2_var.get()
+        start1 = self._srs_start1_entry.get().strip() or "2010-01-01"
+        start2 = self._srs_start2_entry.get().strip() or "2020-01-01"
+        labels = self._srs_etf_to_sector
+        # Always scan up to today — SRS is a real-time snapshot, not historical.
+        import datetime as _dt
+        today  = _dt.date.today().strftime("%Y-%m-%d")
+
+        self._progress.configure(mode="indeterminate")
+        self._progress.grid()
+        self._progress.start()
+
+        def _worker() -> None:
+            try:
+                from concurrent.futures import ThreadPoolExecutor as _TPE
+                with _TPE(max_workers=2) as pool:
+                    f1 = pool.submit(calc_sector_rs_scan, checked, benchmark,
+                                     start1, today, ma1, tf1, labels)
+                    f2 = pool.submit(calc_sector_rs_scan, checked, benchmark,
+                                     start2, today, ma2, tf2, labels)
+                    res_tf1 = f1.result()
+                    res_tf2 = f2.result()
+
+                merged = _merge_srs_results(res_tf1, res_tf2)
+                meta   = {
+                    "benchmark": benchmark,
+                    "ma1":    ma1,  "ma2":    ma2,
+                    "tf1":    tf1,  "tf2":    tf2,
+                    "start1": start1, "start2": start2,
+                }
+                self.after(0, self._render, merged, meta)
+            except Exception as exc:
+                self.after(0, self._show_error,
+                           f"Sector RS Scan failed: {type(exc).__name__}: {exc}")
             finally:
                 self.after(0, self._finish_load)
 
@@ -623,8 +1090,8 @@ class BreadthPanel(ctk.CTkFrame):
 
     # ── Rendering ──────────────────────────────────────────────────────────────
 
-    def _prompt_reload(self) -> None:
-        """Clear the chart and show a hint to reload after a kind switch."""
+    def _prompt_load(self) -> None:
+        """Clear the chart and prompt a load for a not-yet-loaded function."""
         if self._canvas is not None:
             self._canvas.get_tk_widget().destroy()
             self._canvas = None
@@ -634,19 +1101,46 @@ class BreadthPanel(ctk.CTkFrame):
         if self._sb_container is not None:
             self._sb_container.destroy()
             self._sb_container = None
+        if self._srs_container is not None:
+            self._srs_container.destroy()
+            self._srs_container = None
         self._placeholder.configure(
-            text="Indicator type changed.\nClick  ▶  Load Data to refresh."
+            text="This view isn't loaded yet.\nClick  ▶  Load Data to fetch it."
         )
         self._placeholder.place(relx=0.5, rely=0.5, anchor="center")
 
     def _render(self, df: object, snapshot: dict) -> None:
         """
-        Destroy any existing figure, draw the selected indicator, update dashboard.
+        Cache a freshly-loaded result under its kind, then draw it.
 
-        Called on the main thread via after(0, ...) from _worker.
+        Called on the main thread via after(0, ...) from a worker. Each kind
+        keeps its own cache slot so switching indicators later re-renders
+        instantly without a reload.
         """
-        self._df       = df
-        self._snapshot = snapshot
+        ind  = self._indicator_var.get()
+        kind = self._kind_of(ind)
+        entry: dict = {"df": df, "snapshot": snapshot}
+        if kind == "breadth":
+            # Remember the universe so the chart can re-label on a later switch.
+            entry["index"] = getattr(self, "_breadth_index", "S&P 500")
+        self._cache[kind] = entry
+        self._draw_from_cache(kind)
+
+    def _draw_from_cache(self, kind: str) -> None:
+        """
+        Destroy any existing figure and draw *kind*'s cached result.
+
+        Drives both fresh loads (via _render) and indicator switches back to an
+        already-loaded function. The current sub-indicator is honoured, so the
+        four breadth views share one cache slot but draw distinct charts.
+        """
+        entry = self._cache.get(kind)
+        if entry is None:
+            return
+        df       = entry["df"]
+        snapshot = entry["snapshot"]
+        if kind == "breadth":
+            self._breadth_index = entry.get("index", "S&P 500")
 
         # Hide placeholder after first successful render
         self._placeholder.place_forget()
@@ -662,14 +1156,17 @@ class BreadthPanel(ctk.CTkFrame):
         if self._sb_container is not None:
             self._sb_container.destroy()
             self._sb_container = None
+        if self._srs_container is not None:
+            self._srs_container.destroy()
+            self._srs_container = None
 
         ind = self._indicator_var.get()
-        self._df_kind = self._kind_of(ind)
-
         if ind == "Strategy Breadth":
             self._draw_strategy_breadth(df)
         elif ind == "Relative Strength":
             self._draw_relative_strength(df)
+        elif ind == "Sector RS Scan":
+            self._draw_sector_rs_scan(df, snapshot)
         else:
             self._draw_breadth_indicator(df, ind)
 
@@ -703,9 +1200,6 @@ class BreadthPanel(ctk.CTkFrame):
             self._plot_summation(ax_ind, df)
         elif indicator == "NH/NL Index":
             self._plot_nhnl(ax_ind, df)
-        elif indicator == "Volume Ratio":
-            self._plot_volume_ratio(ax_ind, df)
-
         # X-axis date formatting
         locator   = mdates.AutoDateLocator()
         formatter = mdates.AutoDateFormatter(locator)
@@ -769,34 +1263,35 @@ class BreadthPanel(ctk.CTkFrame):
                   facecolor=_DARK_AX, labelcolor=_DARK_TEXT,
                   edgecolor=_DARK_GRID)
 
-    def _plot_volume_ratio(self, ax: object, df: object) -> None:
-        """Plot Upside Volume % as a line with a 50 % reference line."""
-        y = df["upvol_pct"]
-        ax.plot(df.index, y, color=_ACCENT_B, linewidth=1.0,
-                label="Upside Volume %")
-        ax.axhline(50, color="#888888", linewidth=1.0, linestyle="--",
-                   label="50 % line")
-        ax.fill_between(df.index, y, 50,
-                        where=(y >= 50), facecolor=_ACCENT_G, alpha=0.25)
-        ax.fill_between(df.index, y, 50,
-                        where=(y < 50),  facecolor=_ACCENT_R, alpha=0.25)
-        ax.set_ylim(0, 100)
-        ax.set_ylabel("Upside Vol %", color=_DARK_TEXT, fontsize=9)
-        ax.legend(loc="upper left", fontsize=8,
-                  facecolor=_DARK_AX, labelcolor=_DARK_TEXT,
-                  edgecolor=_DARK_GRID)
-
     def _draw_relative_strength(self, df: object) -> None:
-        """Draw a single-subplot Relative Strength Ratio chart."""
-        sym_a = self._sym_a_entry.get().strip().upper()
-        sym_b = self._sym_b_entry.get().strip().upper()
+        """Draw RS_Ratio line with its SMA and bullish/bearish fill zones."""
+        sym_a     = self._sym_a_entry.get().strip().upper()
+        sym_b     = self._sym_b_entry.get().strip().upper()
+        tf_label  = self._rs_tf_var.get()
+        try:
+            ma_period = max(1, int(self._rs_ma_entry.get().strip()))
+        except ValueError:
+            ma_period = 42
 
         fig, ax = plt.subplots(1, 1, figsize=(9, 6))
         self._apply_chart_theme(fig, [ax])
 
-        ax.plot(df.index, df["RS_Ratio"], color=_ACCENT_Y, linewidth=1.2,
+        ratio = df["RS_Ratio"]
+        ma    = df["RS_MA"]
+
+        ax.plot(df.index, ratio, color=_ACCENT_Y, linewidth=1.2,
                 label=f"{sym_a} / {sym_b}")
-        ax.set_title(f"Relative Strength: {sym_a} / {sym_b}",
+        ax.plot(df.index, ma, color="#aaaaaa", linewidth=1.0,
+                linestyle="--", label=f"SMA({ma_period})")
+
+        ax.fill_between(df.index, ratio, ma,
+                        where=(ratio >= ma),
+                        facecolor=_ACCENT_G, alpha=0.20, label="Bullish")
+        ax.fill_between(df.index, ratio, ma,
+                        where=(ratio < ma),
+                        facecolor=_ACCENT_R, alpha=0.20, label="Bearish")
+
+        ax.set_title(f"Relative Strength: {sym_a} / {sym_b}  [{tf_label}]",
                      color=_DARK_TEXT, fontsize=11)
         ax.set_ylabel(f"{sym_a} / {sym_b}", color=_DARK_TEXT, fontsize=9)
         ax.legend(loc="upper left", fontsize=8,
@@ -811,6 +1306,151 @@ class BreadthPanel(ctk.CTkFrame):
 
         fig.tight_layout(pad=1.2)
         self._embed_figure(fig)
+
+    def _draw_sector_rs_scan(self, results: object, meta: dict) -> None:
+        """Render dual-TF Sector RS Scan as a side-by-side scrollable table."""
+        rows: list  = results if isinstance(results, list) else []
+        benchmark = meta.get("benchmark", "SPY")
+        ma1       = meta.get("ma1", 42)
+        ma2       = meta.get("ma2", 42)
+        tf1       = meta.get("tf1", "1wk")
+        tf2       = meta.get("tf2", "1d")
+        start1    = meta.get("start1", "")
+        start2    = meta.get("start2", "")
+
+        n_both_bull  = sum(1 for r in rows
+                           if r.get("tf1") and r["tf1"]["above"]
+                           and r.get("tf2") and r["tf2"]["above"])
+        n_both_bear  = sum(1 for r in rows
+                           if r.get("tf1") and not r["tf1"]["above"]
+                           and r.get("tf2") and not r["tf2"]["above"])
+        n_mixed      = len(rows) - n_both_bull - n_both_bear
+
+        container = ctk.CTkFrame(self._chart_frame, fg_color=_DARK_BG,
+                                 corner_radius=0)
+        container.pack(fill="both", expand=True)
+        self._srs_container = container
+
+        # ── Summary bar ──────────────────────────────────────────────────────
+        summary = ctk.CTkFrame(container, fg_color="#111111", height=44,
+                               corner_radius=0)
+        summary.pack(fill="x")
+        summary.pack_propagate(False)
+        tf1_lbl = f"{tf1}  MA({ma1})  from {start1}" if start1 else f"{tf1} MA({ma1})"
+        tf2_lbl = f"{tf2}  MA({ma2})  from {start2}" if start2 else f"{tf2} MA({ma2})"
+        title_txt = (
+            f"Sector RS Scan  vs {benchmark}   "
+            f"[{tf1_lbl}]  /  [{tf2_lbl}]   "
+            f"✅✅ {n_both_bull}   ↕ {n_mixed}   ❌❌ {n_both_bear}"
+        )
+        ctk.CTkLabel(summary, text=title_txt,
+                     font=("Arial", 11, "bold"),
+                     text_color="#e5e5ea").pack(side="left", padx=14, pady=10)
+
+        # ── Column layout ─────────────────────────────────────────────────────
+        # cols: 0=ETF  1=Sector  2=TF1 Status  3=TF1 Streak  4=TF1 Δ
+        #                        5=TF2 Status  6=TF2 Streak  7=TF2 Δ
+        # minsize fixes minimum pixel width per column; weight=1 on col 1 only
+        # so Sector absorbs leftover space while all numeric cols stay fixed.
+        _COL_MIN = (65, 140, 90, 68, 80, 90, 68, 80)
+        _COL_WGT = (0,   1,  0,  0,  0,  0,  0,  0)
+        NCOLS    = len(_COL_MIN)
+        _PX      = (10, 6)   # (left_padx, right_padx) for every cell
+
+        def _cfg_cols(frame: ctk.CTkFrame) -> None:
+            for i, (mn, wt) in enumerate(zip(_COL_MIN, _COL_WGT)):
+                frame.grid_columnconfigure(i, minsize=mn, weight=wt)
+
+        # ── Single CTkScrollableFrame — header at row 0, data at rows 1+ ──────
+        # Both header and data frames are children of the same scroll canvas,
+        # so they share the same available width and the same minsize column
+        # values → perfect alignment at every row.
+        scroll = ctk.CTkScrollableFrame(container, fg_color=_DARK_BG,
+                                        scrollbar_button_color="#3a3a3c",
+                                        scrollbar_button_hover_color="#555555")
+        scroll.pack(fill="both", expand=True)
+        scroll.grid_columnconfigure(0, weight=1)
+
+        # ── Header (row 0 inside scroll) ──────────────────────────────────────
+        hdr = ctk.CTkFrame(scroll, fg_color="#252528", corner_radius=0)
+        hdr.grid(row=0, column=0, sticky="ew", padx=0, pady=(0, 3))
+        _cfg_cols(hdr)
+
+        # Row 0: "ETF" + "Sector" (rowspan 2) + TF group labels (colspan 3 each)
+        for col, txt in [(0, "ETF"), (1, "Sector")]:
+            ctk.CTkLabel(hdr, text=txt, font=("Arial", 10, "bold"),
+                         text_color="#999999", anchor="w").grid(
+                row=0, column=col, rowspan=2,
+                padx=_PX, pady=7, sticky="w")
+
+        for grp_col, grp_lbl, grp_color in [
+            (2, f"{tf1}  ·  MA({ma1})", "#e65100"),
+            (5, f"{tf2}  ·  MA({ma2})", "#c84b00"),
+        ]:
+            ctk.CTkLabel(hdr, text=grp_lbl,
+                         font=("Arial", 9, "bold"), text_color=grp_color,
+                         anchor="w").grid(
+                row=0, column=grp_col, columnspan=3,
+                padx=_PX, pady=(6, 0), sticky="w")
+
+        # Row 1: per-column sub-labels
+        for col, (txt, color) in enumerate([
+            ("Status", "#e65100"), ("Streak", "#e65100"), ("Δ vs MA", "#e65100"),
+            ("Status", "#c84b00"), ("Streak", "#c84b00"), ("Δ vs MA", "#c84b00"),
+        ], start=2):
+            ctk.CTkLabel(hdr, text=txt, font=("Arial", 8),
+                         text_color=color, anchor="w").grid(
+                row=1, column=col, padx=_PX, pady=(0, 6), sticky="w")
+
+        # ── Helpers ───────────────────────────────────────────────────────────
+        _interval_unit = {"1d": "d", "1wk": "w", "1mo": "mo"}
+
+        def _tf_cells(d: dict | None, interval: str) -> tuple:
+            if d is None:
+                return ("—", "—", "—", "#444444")
+            above    = d.get("above", False)
+            streak   = d.get("streak", 0)
+            rs_ratio = d.get("rs_ratio", 0.0)
+            rs_ma    = d.get("rs_ma", 1.0) or 1.0
+            diff_pct = (rs_ratio / rs_ma - 1) * 100
+            status   = "✅ Bull" if above else "❌ Bear"
+            fg       = _ACCENT_G if above else _ACCENT_R
+            unit     = _interval_unit.get(interval, "")
+            return (status, f"{streak}{unit}", f"{diff_pct:+.2f}%", fg)
+
+        def _row_bg(row: dict) -> str:
+            d1 = row.get("tf1"); d2 = row.get("tf2")
+            a1 = d1["above"] if d1 else None
+            a2 = d2["above"] if d2 else None
+            if a1 is True  and a2 is True:  return "#162816"
+            if a1 is False and a2 is False: return "#281616"
+            return "#1e1a10"
+
+        # ── Data rows (start at row 1 inside scroll) ──────────────────────────
+        for idx, row in enumerate(rows):
+            ticker = row.get("ticker", "")
+            sector = row.get("sector", "")
+            bg     = _row_bg(row)
+            s1, k1, d1, fg1 = _tf_cells(row.get("tf1"), tf1)
+            s2, k2, d2, fg2 = _tf_cells(row.get("tf2"), tf2)
+
+            rf = ctk.CTkFrame(scroll, fg_color=bg, corner_radius=0)
+            rf.grid(row=idx + 1, column=0, sticky="ew", padx=0, pady=1)
+            _cfg_cols(rf)
+
+            for col, (val, color, fnt) in enumerate([
+                (ticker, "#e5e5ea",  ("Arial", 11, "bold")),
+                (sector, "#888888",  ("Arial", 10)),
+                (s1,     fg1,        ("Arial", 11)),
+                (k1,     fg1,        ("Arial", 11)),
+                (d1,     fg1,        ("Arial", 11)),
+                (s2,     fg2,        ("Arial", 11)),
+                (k2,     fg2,        ("Arial", 11)),
+                (d2,     fg2,        ("Arial", 11)),
+            ]):
+                ctk.CTkLabel(rf, text=val, font=fnt,
+                             text_color=color, anchor="w").grid(
+                    row=0, column=col, padx=_PX, pady=5, sticky="w")
 
     def _draw_strategy_breadth(self, result: object) -> None:
         """Render the index-wide Strategy Breadth result as a gauge + counts.

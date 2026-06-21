@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import csv
 import logging
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional, cast
 
 import numpy as np
@@ -215,8 +217,14 @@ class RiskEngine:
         sharpe = self._sharpe(port_returns)
         sortino = self._sortino(port_returns)
         max_dd = self._max_drawdown(port_returns)
+        # Equity VaR (delta-normal, 95% 1-day) on the *stock* notional only. The
+        # option book is added separately as delta-adjusted VaR below (after the
+        # per-option Greeks are backfilled) so option premium is never scaled by
+        # equity volatility. NOTE: this changes the base from total_mv → stock_mv,
+        # which also fixes an options-only portfolio reading 0 VaR.
+        stock_mv = sum(r.market_value or 0.0 for r in stock_rows)
         port_std = float(port_returns.std()) if len(port_returns) > 1 else 0.0
-        var_95 = port_std * 1.645 * total_mv
+        var_95_equity = port_std * 1.645 * stock_mv
 
         sectors = self._sector_weights(stock_positions, stock_rows, cache.sectors)
         corr = self._correlation(stock_tickers, returns_1y)
@@ -242,6 +250,15 @@ class RiskEngine:
                 orow.gamma = g.gamma
                 orow.theta = g.theta
                 orow.vega = g.vega
+
+        # Delta-adjusted option VaR, combined by **simple addition** (not RSS):
+        # the options sit on the same underlyings that drive the equity book, so
+        # their risk is ~perfectly correlated with it. RSS assumes independence
+        # and would understate tail risk — the dangerous direction for a risk
+        # tool — so we add linearly (conservative, internally consistent with the
+        # linear sum already used inside _options_var).
+        var_95_options = self._options_var(option_rows, market_data, returns_1y)
+        var_95 = var_95_equity + var_95_options
 
         beta_delta = self._beta_weighted_delta(
             stock_rows, option_rows, market_data, returns_1y, spy_returns
@@ -431,6 +448,36 @@ class RiskEngine:
             bwd += orow.delta * orow.contracts * 100 * beta * spot
         return float(bwd)
 
+    def _options_var(
+        self,
+        option_rows: list[OptionRiskRow],
+        market_data: dict[str, Any],
+        returns: dict[str, pd.Series],
+    ) -> float:
+        """Delta-normal 95% 1-day VaR contribution of the option book.
+
+        Per option: ``|δ · contracts · 100 · S| · σ_underlying · 1.645`` — the
+        dollar delta exposure × the underlying's daily return σ at the 95%
+        z-score. Summed (absolute) across options. Reads the already-backfilled
+        ``orow.delta`` (no Greeks recompute); rows without a delta, an underlying
+        spot, or return history are skipped — the same coverage as the
+        beta-weighted-delta path.
+        """
+        total = 0.0
+        for orow in option_rows:
+            if orow.delta is None:
+                continue
+            spot = _safe_price(market_data, f"{orow.ticker}::stock", [f"{orow.ticker}::etf"])
+            if spot is None:
+                continue
+            series = returns.get(orow.ticker, pd.Series(dtype=float))
+            if len(series) < 2:
+                continue
+            sigma = float(series.std())
+            dollar_delta = orow.delta * orow.contracts * 100 * spot
+            total += abs(dollar_delta) * sigma * 1.645
+        return total
+
     def _risk_contributions(
         self,
         tickers: list[str],
@@ -481,3 +528,49 @@ class RiskEngine:
             return pd.DataFrame()
         df = pd.DataFrame(frames).dropna()
         return df.corr()
+
+
+_EXPORT_DIR = Path(__file__).resolve().parents[1] / "exports"
+
+_EXPORT_FIELDS = [
+    "timestamp", "VaR_95", "Sharpe", "Sortino", "MaxDrawdown",
+    "BetaWtdDelta", "NetDelta", "TotalTheta", "NetVega", "top_risk_contributor",
+]
+
+
+def export_risk_report(report: RiskReport, directory: Optional[Path] = None) -> Path:
+    """Write a one-row CSV snapshot of the headline risk metrics; return its path.
+
+    Pure local I/O (no network) — safe to call inline from the UI. The directory
+    is created on demand and the filename is timestamped to the second, so
+    repeated exports never clobber each other. Greek fields are blank when the
+    portfolio holds no options.
+    """
+    out_dir = directory or _EXPORT_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now()
+    path = out_dir / f"risk_report_{ts:%Y%m%d_%H%M%S}.csv"
+
+    pg = report.portfolio_greeks
+    top_contributor = ""
+    if report.risk_contributions:
+        tkr, pct = max(report.risk_contributions.items(), key=lambda kv: kv[1])
+        top_contributor = f"{tkr} ({pct:.1f}%)"
+
+    row = {
+        "timestamp": ts.isoformat(timespec="seconds"),
+        "VaR_95": f"{report.var_95_1day:.2f}",
+        "Sharpe": f"{report.sharpe_ratio:.4f}",
+        "Sortino": f"{report.sortino_ratio:.4f}",
+        "MaxDrawdown": f"{report.max_drawdown:.4f}",
+        "BetaWtdDelta": f"{report.beta_weighted_delta:.2f}",
+        "NetDelta": f"{pg.net_delta:.4f}" if pg else "",
+        "TotalTheta": f"{pg.total_theta:.2f}" if pg else "",
+        "NetVega": f"{pg.net_vega:.2f}" if pg else "",
+        "top_risk_contributor": top_contributor,
+    }
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=_EXPORT_FIELDS)
+        writer.writeheader()
+        writer.writerow(row)
+    return path

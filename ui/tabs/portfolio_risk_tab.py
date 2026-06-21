@@ -14,7 +14,12 @@ import pandas as pd
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
 from analytics.portfolio_schema import Portfolio, _parse_date
-from analytics.risk_engine import MarketHistoryCache, RiskEngine, RiskReport
+from analytics.risk_engine import (
+    MarketHistoryCache,
+    RiskEngine,
+    RiskReport,
+    export_risk_report,
+)
 from analytics.risk_history import RiskHistoryEngine, RiskHistoryReport
 from analytics.scenario_engine import ScenarioEngine, ScenarioResult
 from analytics.volatility_engine import (
@@ -43,11 +48,44 @@ _GRN = "#28a745"
 _RED = "#dc3545"
 _AMBER_BG = "#fff3cd"   # DTE ≤ 14 row tint
 _RED_BG   = "#f8d7da"   # DTE ≤ 7 row tint (gamma-urgency)
+_WARN     = "#b35900"   # scope/selection notice text (amber on light bg)
 
 _FONT_H  = ("Arial", 12, "bold")
 _FONT_B  = ("Arial", 11, "bold")
 _FONT_N  = ("Arial", 11)
 _FONT_SM = ("Arial", 10)
+
+class _Tooltip:
+    """Lightweight hover tooltip for any tk/ctk widget (pure UI affordance — no
+    logic). Shows `text` in a borderless toplevel while the pointer is over the
+    widget."""
+
+    def __init__(self, widget: ctk.CTkBaseClass, text: str) -> None:
+        self._widget = widget
+        self._text = text
+        self._tip: Optional[ctk.CTkToplevel] = None
+        widget.bind("<Enter>", self._show)
+        widget.bind("<Leave>", self._hide)
+
+    def _show(self, _event=None) -> None:
+        if self._tip is not None:
+            return
+        x = self._widget.winfo_rootx() + 16
+        y = self._widget.winfo_rooty() + self._widget.winfo_height() + 6
+        self._tip = ctk.CTkToplevel(self._widget)
+        self._tip.wm_overrideredirect(True)
+        self._tip.wm_geometry(f"+{x}+{y}")
+        self._tip.attributes("-topmost", True)
+        ctk.CTkLabel(
+            self._tip, text=self._text, font=_FONT_SM, text_color=_T1,
+            fg_color=_AMBER_BG, corner_radius=4,
+        ).pack(padx=8, pady=4)
+
+    def _hide(self, _event=None) -> None:
+        if self._tip is not None:
+            self._tip.destroy()
+            self._tip = None
+
 
 def _dte_tint(dte: int) -> Optional[str]:
     """Gamma-urgency row tint by days-to-expiry (§2.5): red ≤ 7, amber ≤ 14."""
@@ -99,7 +137,18 @@ class PortfolioRiskTab(ctk.CTkFrame):
         self._group_collapsed: dict[str, bool] = {}
         self._risk_limits: dict = self._load_risk_limits()
 
+        # Add-position before/after panel state (workflow #2). _pending_add holds
+        # the pre-add risk snapshot until the post-add refresh lands.
+        self._pending_add: Optional[dict] = None
+        self._cmp_panel: Optional[ctk.CTkFrame] = None
+        self._cmp_after_id: Optional[str] = None
+
         self._build_top_bar()
+        self._build_workflow_banner()
+        # Slot for the post-add comparison panel: below the workflow banner,
+        # above the positions table. Empty (≈0 height) until a panel is shown.
+        self._cmp_host = ctk.CTkFrame(self, fg_color="transparent")
+        self._cmp_host.pack(fill="x", padx=0, pady=0)
         self._build_positions_table()
         self._build_risk_panels()
 
@@ -129,10 +178,12 @@ class PortfolioRiskTab(ctk.CTkFrame):
             values=["Paper (yfinance)", "Live (IBKR)"],
             command=self._on_source_change,
             fg_color=_BG3,
-            selected_color=_T1,
-            selected_hover_color=_T2,
-            text_color=_T1,
-            font=_FONT_N,
+            selected_color="#1f6feb",          # blue — clearly the active segment
+            selected_hover_color="#1a5fd0",
+            unselected_color="#444444",         # dark grey — inactive segment
+            unselected_hover_color="#333333",
+            text_color="#ffffff",               # white reads on both backgrounds
+            font=_FONT_B,
         )
         self._source_btn.set("Paper (yfinance)")
         self._source_btn.pack(side="left", padx=12, pady=8)
@@ -165,7 +216,7 @@ class PortfolioRiskTab(ctk.CTkFrame):
         self._add_btn = ctk.CTkButton(
             bar,
             text="＋ Add Position",
-            command=self._open_trade_form,
+            command=self._on_add_position_clicked,
             width=120,
             fg_color=_GRN,
             hover_color="#2e7d32",
@@ -175,11 +226,38 @@ class PortfolioRiskTab(ctk.CTkFrame):
         )
         self._add_btn.pack(side="right", padx=12, pady=8)
 
+        # Expands the inline risk-analysis section (Greeks / Metrics / Scenario / …).
+        ctk.CTkButton(
+            bar,
+            text="📊 Risk Analysis",
+            command=self._expand_risk_section,
+            width=130,
+            fg_color="#1f6feb",
+            hover_color="#1a5fd0",
+            text_color="#ffffff",
+            font=_FONT_B,
+            corner_radius=5,
+        ).pack(side="right", padx=(0, 4), pady=8)
+
+    # ── Workflow Banner ───────────────────────────────────────────────────────
+
+    def _build_workflow_banner(self) -> None:
+        # Sticky guidance strip — always visible above the positions table.
+        banner = ctk.CTkFrame(self, fg_color=_BG3, corner_radius=6)
+        banner.pack(fill="x", padx=8, pady=(0, 4))
+        ctk.CTkLabel(
+            banner,
+            text="①  Refresh   →   ②  Risk Analysis   →   ③  Επέλεξε καρτέλα",
+            font=_FONT_B, text_color=_T1,
+        ).pack(side="left", padx=12, pady=6)
+
     # ── Positions Table ───────────────────────────────────────────────────────
 
     def _build_positions_table(self) -> None:
+        # Top half of the tab. expand=True means it reclaims the full height
+        # whenever the lower risk-analysis section is collapsed.
         frame = ctk.CTkFrame(self, fg_color=_BG1, corner_radius=6)
-        frame.pack(fill="x", padx=8, pady=(0, 4))
+        frame.pack(fill="both", expand=True, padx=8, pady=(0, 4))
 
         title_bar = ctk.CTkFrame(frame, fg_color="transparent")
         title_bar.pack(fill="x", padx=12, pady=(8, 2))
@@ -193,20 +271,30 @@ class PortfolioRiskTab(ctk.CTkFrame):
             fg_color=_BG3, hover_color="#cccccc", text_color=_T2, font=_FONT_SM,
             corner_radius=4, command=self._on_deselect_all,
         ).pack(side="right", padx=(4, 0))
-        ctk.CTkButton(
+        select_all_btn = ctk.CTkButton(
             title_bar, text="Select All", width=80, height=22,
             fg_color=_BG3, hover_color="#cccccc", text_color=_T2, font=_FONT_SM,
             corner_radius=4, command=self._on_select_all,
-        ).pack(side="right", padx=(4, 0))
+        )
+        select_all_btn.pack(side="right", padx=(4, 0))
+        _Tooltip(select_all_btn, "Δεν επηρεάζει τα tabs Volatility & History")
         ctk.CTkLabel(
             title_bar, text="Metrics filter:", font=_FONT_SM, text_color=_T3
         ).pack(side="right", padx=(0, 4))
+
+        # DTE color legend (mirrors _dte_tint row tints).
+        legend = ctk.CTkFrame(frame, fg_color="transparent")
+        legend.pack(fill="x", padx=12, pady=(0, 2))
+        ctk.CTkLabel(
+            legend, text="🔴 DTE ≤ 7 ημέρες     🟠 DTE ≤ 14 ημέρες",
+            font=_FONT_SM, text_color=_T2,
+        ).pack(side="left")
 
         self._positions_scroll = ctk.CTkScrollableFrame(
             frame, fg_color=_BG2, height=200
         )
         self._positions_scroll.configure(fg_color=_BG2)
-        self._positions_scroll.pack(fill="x", padx=8, pady=(0, 8))
+        self._positions_scroll.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
     def _render_positions(self, report: RiskReport) -> None:
         for w in self._positions_scroll.winfo_children():
@@ -414,28 +502,84 @@ class PortfolioRiskTab(ctk.CTkFrame):
     # ── Risk Panels ───────────────────────────────────────────────────────────
 
     def _build_risk_panels(self) -> None:
+        # Risk analysis is docked in the lower half of this tab as a collapsible
+        # section (was a standalone Toplevel). Header bar is always visible; the
+        # body (the 6-tab analysis view) is packed/forgotten by the toggle.
+
+        # ── Header bar — always visible ───────────────────────────────────────
+        self._risk_header = ctk.CTkFrame(self, fg_color=_BG1, corner_radius=6)
+        self._risk_header.pack(fill="x", padx=8, pady=(4, 0))
+
+        self._risk_toggle_btn = ctk.CTkButton(
+            self._risk_header, text="▶ Risk Analysis", width=160, anchor="w",
+            fg_color=_BG3, hover_color="#d5d5d5", text_color=_T1,
+            font=_FONT_B, corner_radius=5, command=self._toggle_risk_section,
+        )
+        self._risk_toggle_btn.pack(side="left", padx=8, pady=6)
+
+        # Shown only when the section is expanded before any Refresh (empty/
+        # unloaded portfolio). Packed lazily in _expand_risk_section.
+        self._risk_warn_banner = ctk.CTkFrame(
+            self._risk_header, fg_color=_RED_BG, corner_radius=6
+        )
+        ctk.CTkLabel(
+            self._risk_warn_banner, text="⚠ Κάνε Refresh πρώτα",
+            font=_FONT_B, text_color=_T1,
+        ).pack(side="left", padx=12, pady=4)
+        ctk.CTkButton(
+            self._risk_warn_banner, text="Refresh", width=90,
+            fg_color=_GRN, hover_color="#2e7d32", text_color="#ffffff",
+            font=_FONT_B, corner_radius=5, command=self._on_refresh,
+        ).pack(side="left", padx=(0, 12), pady=4)
+
+        # ── Body — lower half, packed/forgotten by the toggle ─────────────────
+        # Render-on-demand: while collapsed, refreshes only flag the section
+        # dirty; the heavy panels (matplotlib history/vol/correlation) are drawn
+        # lazily when it's next expanded.
+        self._risk_body = ctk.CTkFrame(self, fg_color=_BG1, corner_radius=6)
+        self._risk_expanded = False
+        self._risk_dirty = False
+
         self._risk_tabs = ctk.CTkTabview(
-            self,
+            self._risk_body,
             fg_color=_BG1,
             segmented_button_fg_color=_BG1,
             segmented_button_selected_color=_BG3,
             segmented_button_selected_hover_color="#d5d5d5",
             segmented_button_unselected_color=_BG1,
             text_color=_T2,
+            command=self._on_risk_tab_change,
         )
         self._risk_tabs.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
         self._tab_greeks   = self._risk_tabs.add("Greeks")
         self._tab_metrics  = self._risk_tabs.add("Risk Metrics")
         self._tab_corr     = self._risk_tabs.add("Correlation")
-        self._tab_scenario = self._risk_tabs.add("🎯 Scenario")
-        self._tab_vol      = self._risk_tabs.add("📈 Volatility")
-        self._tab_history  = self._risk_tabs.add("📊 History")
+        self._tab_scenario = self._risk_tabs.add("Scenario")
+        self._tab_vol      = self._risk_tabs.add("Volatility")
+        self._tab_history  = self._risk_tabs.add("History")
+
+        # Remembered across Refresh so re-rendering never yanks the user's tab.
+        self._active_risk_tab = "Greeks"
+        self._risk_tabs.set(self._active_risk_tab)
 
         self._greeks_scroll = ctk.CTkScrollableFrame(
             self._tab_greeks, fg_color=_BG2
         )
         self._greeks_scroll.pack(fill="both", expand=True, padx=4, pady=4)
+
+        # Export toolbar — persistent (sits above the cleared-on-render frame).
+        metrics_bar = ctk.CTkFrame(self._tab_metrics, fg_color=_BG1, corner_radius=0)
+        metrics_bar.pack(fill="x", padx=4, pady=(4, 0))
+        ctk.CTkButton(
+            metrics_bar, text="Export CSV", width=100, height=24,
+            fg_color=_BG3, hover_color="#cccccc", text_color=_T2,
+            font=_FONT_SM, corner_radius=4, command=self._on_export_risk,
+        ).pack(side="right", padx=8, pady=4)
+        self._metrics_export_lbl = ctk.CTkLabel(
+            metrics_bar, text="", font=_FONT_SM, text_color=_T3
+        )
+        self._metrics_export_lbl.pack(side="right", padx=4)
 
         self._metrics_frame = ctk.CTkScrollableFrame(
             self._tab_metrics, fg_color=_BG2
@@ -448,6 +592,60 @@ class PortfolioRiskTab(ctk.CTkFrame):
         self._build_scenario_tab()
         self._build_volatility_tab()
         self._build_history_tab()
+
+    # ── Risk Section Toggle ────────────────────────────────────────────────────
+
+    def _on_risk_tab_change(self, *_args) -> None:
+        """Remember the active analysis tab (CTkTabview fires this on switch)."""
+        self._active_risk_tab = self._risk_tabs.get()
+
+    def _toggle_risk_section(self) -> None:
+        if self._risk_expanded:
+            self._collapse_risk_section()
+        else:
+            self._expand_risk_section()
+
+    def _expand_risk_section(self) -> None:
+        """Reveal the analysis tabview (lower half), drawing any deferred update
+        first so it appears already-populated. Idempotent."""
+        self._risk_expanded = True
+        self._risk_toggle_btn.configure(text="▼ Risk Analysis")
+        # No Refresh yet → prompt for one in the header; otherwise hide the banner.
+        if self._last_portfolio is None:
+            self._risk_warn_banner.pack(side="right", padx=8, pady=4)
+        else:
+            self._risk_warn_banner.pack_forget()
+        self._risk_body.pack(fill="both", expand=True, padx=8, pady=(0, 4))
+        if self._risk_dirty:
+            self._sync_risk_section()
+        # Restore whichever analysis tab was last open.
+        self._risk_tabs.set(self._active_risk_tab)
+
+    def _collapse_risk_section(self) -> None:
+        """Hide the tabview without destroying its widgets — the positions table
+        reclaims the full height."""
+        self._risk_expanded = False
+        self._risk_toggle_btn.configure(text="▶ Risk Analysis")
+        self._risk_warn_banner.pack_forget()
+        self._risk_body.pack_forget()
+
+    def _sync_risk_section(self) -> None:
+        """Render the full risk-section contents from the current reports. Called
+        when the section becomes visible, or directly when it's already open."""
+        if self._report is not None:
+            self._render_risk_panels(self._report)
+        elif self._last_portfolio is not None:
+            # A refresh happened but the current selection is empty.
+            self._render_empty_selection()
+        self._render_volatility()
+        period = self._hist_period_btn.get()
+        window = int(self._hist_window_btn.get().replace("d", ""))
+        self._render_history(period, window)
+        self._update_scope_notices()
+        # Re-rendering panel contents never touches tab selection, but assert the
+        # remembered tab so a Refresh always lands the user where they left off.
+        self._risk_tabs.set(self._active_risk_tab)
+        self._risk_dirty = False
 
     def _render_risk_panels(self, report: RiskReport) -> None:
         self._render_greeks(report)
@@ -506,6 +704,12 @@ class PortfolioRiskTab(ctk.CTkFrame):
             row.pack(fill="x", padx=4, pady=2)
             ctk.CTkLabel(row, text=label, font=_FONT_N, text_color=_T2, width=180, anchor="w").pack(side="left", padx=8, pady=4)
             ctk.CTkLabel(row, text=val,   font=_FONT_B, text_color=_T1, anchor="w").pack(side="left", padx=8)
+            # Selection what-if (#3): show VaR vs the full-portfolio baseline.
+            if label.startswith("VaR"):
+                delta = self._var_delta_view(report.var_95_1day)
+                if delta is not None:
+                    text, color = delta
+                    ctk.CTkLabel(row, text=text, font=_FONT_B, text_color=color, anchor="w").pack(side="left")
 
         if report.sector_weights:
             ctk.CTkLabel(
@@ -529,6 +733,19 @@ class PortfolioRiskTab(ctk.CTkFrame):
                 val_color = _RED if i == 0 and len(ranked) > 1 else _T1
                 ctk.CTkLabel(row, text=ticker, font=_FONT_N, text_color=_T2, width=180, anchor="w").pack(side="left", padx=8, pady=4)
                 ctk.CTkLabel(row, text=f"{pct:.1f}%", font=_FONT_B, text_color=val_color, anchor="w").pack(side="left", padx=8)
+
+    def _on_export_risk(self) -> None:
+        """Write the current report's headline metrics to a timestamped CSV (#4).
+        Exports the active (possibly filtered) selection — whatever is on screen."""
+        if self._report is None:
+            self._metrics_export_lbl.configure(text="Κάνε Refresh πρώτα.", text_color=_RED)
+            return
+        try:
+            path = export_risk_report(self._report)
+        except OSError as exc:
+            self._metrics_export_lbl.configure(text=f"Σφάλμα: {exc}", text_color=_RED)
+            return
+        self._metrics_export_lbl.configure(text=f"Saved: {path.name}", text_color=_GRN)
 
     def _render_correlation(self, report: RiskReport) -> None:
         for w in self._corr_frame.winfo_children():
@@ -608,6 +825,33 @@ class PortfolioRiskTab(ctk.CTkFrame):
                 command=lambda k=kw: self._on_scenario_preset(**k),
             ).pack(side="left", padx=4)
 
+        # Custom presets (#3): save the current shock inputs by name, reload later.
+        saved = ctk.CTkFrame(self._tab_scenario, fg_color="transparent")
+        saved.pack(fill="x", padx=12, pady=(0, 4))
+        ctk.CTkLabel(saved, text="Saved:", font=_FONT_SM, text_color=_T3).pack(
+            side="left", padx=(0, 6))
+        self._scn_preset_menu = ctk.CTkOptionMenu(
+            saved, values=self._scenario_preset_names() or ["—"],
+            command=self._on_load_scenario_preset,
+            fg_color=_BG3, button_color=_BG3, button_hover_color="#d5d5d5",
+            text_color=_T1, dropdown_fg_color=_BG1, dropdown_hover_color=_BG3,
+            dropdown_text_color=_T1, font=_FONT_SM, width=150,
+        )
+        self._scn_preset_menu.set("—")
+        self._scn_preset_menu.pack(side="left", padx=(0, 12))
+        self._scn_preset_name = ctk.CTkEntry(
+            saved, width=120, fg_color=_BG1, border_color=_BG3, text_color=_T1,
+            font=_FONT_N, corner_radius=4, placeholder_text="όνομα preset",
+        )
+        self._scn_preset_name.pack(side="left", padx=(0, 4))
+        ctk.CTkButton(
+            saved, text="Αποθήκευση preset", height=22,
+            fg_color=_T1, hover_color=_T2, text_color="#ffffff",
+            font=_FONT_SM, corner_radius=4, command=self._on_save_scenario_preset,
+        ).pack(side="left", padx=4)
+        self._scn_preset_msg = ctk.CTkLabel(saved, text="", font=_FONT_SM, text_color=_T3)
+        self._scn_preset_msg.pack(side="left", padx=(8, 0))
+
         self._scenario_scroll = ctk.CTkScrollableFrame(self._tab_scenario, fg_color=_BG2)
         self._scenario_scroll.pack(fill="both", expand=True, padx=4, pady=4)
         ctk.CTkLabel(
@@ -639,6 +883,69 @@ class PortfolioRiskTab(ctk.CTkFrame):
             entry.delete(0, "end")
             entry.insert(0, str(val))
         self._on_scenario_run()
+
+    # ── Scenario Presets (persisted) ───────────────────────────────────────────
+
+    def _scenario_presets_path(self) -> Path:
+        return Path(__file__).resolve().parents[2] / "portfolios" / "scenario_presets.json"
+
+    def _load_scenario_presets(self) -> dict:
+        """Read saved presets (name → {underlying, iv, rate, days}). Missing file
+        / parse error → empty (feature simply inert)."""
+        try:
+            with open(self._scenario_presets_path(), encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _scenario_preset_names(self) -> list[str]:
+        return sorted(self._load_scenario_presets())
+
+    def _on_save_scenario_preset(self) -> None:
+        name = self._scn_preset_name.get().strip()
+        if not name:
+            self._scn_preset_msg.configure(text="Δώσε όνομα.", text_color=_RED)
+            return
+
+        def _num(entry: ctk.CTkEntry) -> float:
+            try:
+                return float(entry.get().strip() or 0)
+            except ValueError:
+                return 0.0
+
+        presets = self._load_scenario_presets()
+        presets[name] = {
+            "underlying": float(self._scn_underlying.get()),
+            "iv": _num(self._scn_iv),
+            "rate": _num(self._scn_rate),
+            "days": int(_num(self._scn_days)),
+        }
+        path = self._scenario_presets_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(presets, fh, indent=2)
+        except OSError as exc:
+            self._scn_preset_msg.configure(text=f"Σφάλμα: {exc}", text_color=_RED)
+            return
+        self._scn_preset_menu.configure(values=self._scenario_preset_names())
+        self._scn_preset_menu.set(name)
+        self._scn_preset_name.delete(0, "end")
+        self._scn_preset_msg.configure(text=f"Saved '{name}'.", text_color=_GRN)
+
+    def _on_load_scenario_preset(self, name: str) -> None:
+        preset = self._load_scenario_presets().get(name)
+        if not preset:
+            return
+        # Reuses the existing preset applier (sets fields + runs the scenario).
+        self._on_scenario_preset(
+            underlying=float(preset.get("underlying", 0.0)),
+            iv=float(preset.get("iv", 0.0)),
+            rate=float(preset.get("rate", 0.0)),
+            days=int(preset.get("days", 0)),
+        )
+        self._scn_preset_msg.configure(text=f"Loaded '{name}'.", text_color=_T3)
 
     def _on_scenario_run(self) -> None:
         for w in self._scenario_scroll.winfo_children():
@@ -737,6 +1044,14 @@ class PortfolioRiskTab(ctk.CTkFrame):
         )
         self._hist_window_btn.set("30d")
         self._hist_window_btn.pack(side="left", pady=8)
+
+        # Flags when History reflects the full portfolio while a position
+        # selection filter is active (Greeks/Metrics follow the selection, this
+        # chart does not — see #3).
+        self._hist_scope_lbl = ctk.CTkLabel(
+            ctrl, text="", font=_FONT_SM, text_color=_WARN
+        )
+        self._hist_scope_lbl.pack(side="right", padx=12, pady=8)
 
         # Canvas container — chart fills here
         self._history_canvas_frame = ctk.CTkFrame(
@@ -905,7 +1220,8 @@ class PortfolioRiskTab(ctk.CTkFrame):
             text_color=_RED if th_breach else _T1,
         )
         self._lbl_updated.configure(
-            text=f"Last updated: {datetime.now().strftime('%H:%M:%S')}"
+            text=f"Last updated: {datetime.now().strftime('%H:%M:%S')}",
+            text_color=_T3,   # reset any prior stale/error highlight
         )
 
     # ── Source Selector ───────────────────────────────────────────────────────
@@ -935,7 +1251,12 @@ class PortfolioRiskTab(ctk.CTkFrame):
             history_report = self._history_engine.compute(
                 portfolio, report.total_market_value, market_data, history=cache
             )
-            underlyings = list(dict.fromkeys(o.ticker for o in report.option_rows))
+            # All equity tickers get an HV cone — option underlyings first (they
+            # also carry an IV line), then plain stocks/ETFs (HV cone only).
+            underlyings = list(dict.fromkeys(
+                [o.ticker for o in report.option_rows]
+                + [s.ticker for s in report.stock_rows]
+            ))
             iv_report = self._vol_engine.compute(underlyings, market_data, cache)
             self.after(
                 0, self._apply_report,
@@ -970,32 +1291,52 @@ class PortfolioRiskTab(ctk.CTkFrame):
             self._pos_vars.clear()
         self._update_summary(report)
         self._render_positions(report)
-        self._render_risk_panels(report)
-        self._render_volatility()
-        # Render history with current selector values
-        period = self._hist_period_btn.get()
-        window = int(self._hist_window_btn.get().replace("d", ""))
-        self._render_history(period, window)
+        # Fresh refresh re-selects everything, so the scope notice clears here.
+        self._update_scope_notices()
+        # The heavy panels are only drawn while the section is expanded;
+        # otherwise defer until the user opens it (render-on-demand).
+        if self._risk_expanded:
+            self._sync_risk_section()
+        else:
+            self._risk_dirty = True
+        # If this refresh followed an Add Position, show the before/after panel (#2).
+        if self._pending_add is not None:
+            self._show_add_comparison(report)
 
     def _show_error(self, msg: str) -> None:
+        # A failed refresh has no "after" numbers — drop any pending comparison.
+        self._pending_add = None
         for w in self._positions_scroll.winfo_children():
             w.destroy()
         ctk.CTkLabel(
             self._positions_scroll, text=f"Error: {msg}",
             font=_FONT_N, text_color=_RED,
         ).pack(padx=8, pady=8)
+        # The risk panels still hold the last good data; flag it as stale so those
+        # numbers aren't mistaken for fresh ones (non-destructive — charts kept).
+        self._lbl_updated.configure(
+            text=f"⚠ Refresh failed — last good data {datetime.now():%H:%M:%S}",
+            text_color=_RED,
+        )
 
     # ── Position Selection ────────────────────────────────────────────────────
 
     def _on_position_toggle(self) -> None:
         if self._last_portfolio is None or self._last_cache is None:
             return
+        self._update_scope_notices()
         selected_keys = {k for k, var in self._pos_vars.items() if var.get()}
         filtered_positions = [
             p for p in self._last_portfolio.positions
             if f"{p.ticker}::{p.position_type}" in selected_keys
         ]
         if not filtered_positions:
+            # Nothing selected → don't leave the previous (full-portfolio) numbers
+            # on screen. Show an explicit empty state instead.
+            self._report = None
+            self._render_empty_selection()
+            if not self._risk_expanded:
+                self._risk_dirty = True
             return
         filtered_portfolio = self._last_portfolio.model_copy(
             update={"positions": filtered_positions}
@@ -1007,7 +1348,12 @@ class PortfolioRiskTab(ctk.CTkFrame):
         )
         self._report = report
         self._update_summary(report)
-        self._render_risk_panels(report)
+        # Defer the panel redraw (incl. the Correlation heatmap) if the section
+        # is collapsed; it'll be drawn on next expand.
+        if self._risk_expanded:
+            self._render_risk_panels(report)
+        else:
+            self._risk_dirty = True
 
     def _on_select_all(self) -> None:
         for var in self._pos_vars.values():
@@ -1017,6 +1363,33 @@ class PortfolioRiskTab(ctk.CTkFrame):
     def _on_deselect_all(self) -> None:
         for var in self._pos_vars.values():
             var.set(False)
+        self._on_position_toggle()
+
+    def _render_empty_selection(self) -> None:
+        """No positions selected — zero the top-bar summary and clear the risk
+        panels so stale (full-portfolio) numbers aren't left on screen."""
+        self._lbl_total_val.configure(text="Total: $0")
+        self._lbl_pnl.configure(text="P&L: $0", text_color=_T1)
+        self._lbl_delta.configure(text="ΔNet: 0.00", text_color=_T1)
+        self._lbl_theta.configure(text="Θ/day: $0.00", text_color=_T1)
+        for frame in (self._greeks_scroll, self._metrics_frame, self._corr_frame):
+            for w in frame.winfo_children():
+                w.destroy()
+            ctk.CTkLabel(
+                frame, text="No positions selected.",
+                font=_FONT_N, text_color=_T3,
+            ).pack(padx=8, pady=8)
+
+    def _selection_is_partial(self) -> bool:
+        """True when at least one position is deselected — the risk panels then
+        reflect a subset while History/Volatility still show the full portfolio."""
+        return bool(self._pos_vars) and any(not v.get() for v in self._pos_vars.values())
+
+    def _update_scope_notices(self) -> None:
+        """Flag on History/Volatility that they ignore the position selection."""
+        text = "⚠ Full portfolio — ignores selection" if self._selection_is_partial() else ""
+        self._hist_scope_lbl.configure(text=text)
+        self._vol_scope_lbl.configure(text=text)
 
     # ── Trade Entry Form ──────────────────────────────────────────────────────
 
@@ -1052,6 +1425,12 @@ class PortfolioRiskTab(ctk.CTkFrame):
         )
         self._vol_period_btn.set("1Y")
         self._vol_period_btn.pack(side="left", pady=8)
+
+        # Same full-portfolio notice as History (see #3).
+        self._vol_scope_lbl = ctk.CTkLabel(
+            ctrl, text="", font=_FONT_SM, text_color=_WARN
+        )
+        self._vol_scope_lbl.pack(side="right", padx=12, pady=8)
 
         self._vol_canvas_frame = ctk.CTkFrame(self._tab_vol, fg_color=_BG2, corner_radius=0)
         self._vol_canvas_frame.pack(fill="both", expand=True)
@@ -1095,22 +1474,22 @@ class PortfolioRiskTab(ctk.CTkFrame):
 
     def _slice_period(self, series: pd.Series, period: str) -> pd.Series:
         days = {"1M": 30, "3M": 90, "6M": 180, "1Y": 365}.get(period, 365)
-        cutoff = pd.Timestamp.today(tz=None) - pd.Timedelta(days=days)
+        # Match the cutoff's tz-awareness to the index so the comparison can't
+        # raise on tz-aware series (naive index → naive now).
+        tz = getattr(series.index, "tz", None)
+        cutoff = pd.Timestamp.now(tz=tz) - pd.Timedelta(days=days)
         return series[series.index >= cutoff]
 
     def _draw_vol_figure(self, m, period: str = "1Y") -> None:
         has_snapshots = not m.snapshots.empty and "current_iv" in m.snapshots.columns
 
-        n_rows = 3 if has_snapshots else 2
-        height_ratios = [2.5, 1.2, 1.5] if has_snapshots else [2.5, 1.2]
-
+        # Panel 3 always present: real snapshot history when available, else a
+        # placeholder so the slot reads as "coming soon" rather than blank.
         fig, axes = plt.subplots(
-            n_rows, 1, sharex=False,
-            figsize=(12, 9 if has_snapshots else 6.5),
-            gridspec_kw={"height_ratios": height_ratios, "hspace": 0.35},
+            3, 1, sharex=False,
+            figsize=(12, 9),
+            gridspec_kw={"height_ratios": [2.5, 1.2, 1.5], "hspace": 0.35},
         )
-        if n_rows == 2:
-            axes = list(axes)
         fig.patch.set_facecolor(_BG2)
 
         # ── Panel 1: Price + HV Cone ───────────────────────────────────────────
@@ -1194,9 +1573,9 @@ class PortfolioRiskTab(ctk.CTkFrame):
         ax2.set_title(hv_text, fontsize=8, loc="left", color=_T2, pad=6)
         ax2.tick_params(axis="x", labelsize=8, colors=_T2)
 
-        # ── Panel 3: IV Snapshots (only if data exists) ────────────────────────
+        # ── Panel 3: IV Snapshots ──────────────────────────────────────────────
+        ax3 = axes[2]
         if has_snapshots:
-            ax3 = axes[2]
             snap = m.snapshots
             iv_col = snap["current_iv"].dropna()
             if not iv_col.empty:
@@ -1215,6 +1594,16 @@ class PortfolioRiskTab(ctk.CTkFrame):
             ax3.xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
             ax3.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=3, maxticks=8))
             fig.autofmt_xdate(rotation=20, ha="right")
+        else:
+            # No snapshot history yet — show a placeholder instead of an empty panel.
+            ax3.set_xticks([])
+            ax3.set_yticks([])
+            ax3.text(0.5, 0.5,
+                     "IV History — χωρίς αποθηκευμένα snapshots ακόμη\n"
+                     "(συσσωρεύεται με κάθε Refresh)",
+                     ha="center", va="center", fontsize=11, color=_T3,
+                     transform=ax3.transAxes)
+            ax3.set_title("IV & HV History", fontsize=10, loc="left", color=_T1, pad=4)
 
         # Common axis styling
         for ax in axes:
@@ -1231,6 +1620,129 @@ class PortfolioRiskTab(ctk.CTkFrame):
         canvas.draw()
         canvas.get_tk_widget().pack(fill="both", expand=True)
         plt.close(fig)
+    # ── Add-Position Workflows ─────────────────────────────────────────────────
+
+    def _var_delta_view(self, current_var: float) -> Optional[tuple[str, str]]:
+        """VaR-vs-baseline annotation for the Risk Metrics tab (#3). Returns
+        (text, color) when a partial selection is active, else None. Green when
+        the selection lowers VaR, red when it raises it. No recompute — reads the
+        already-computed full-portfolio report as the baseline."""
+        if not self._selection_is_partial() or self._full_report is None:
+            return None
+        base = self._full_report.var_95_1day
+        if base == current_var:
+            return None
+        pct = (current_var - base) / base * 100 if base else 0.0
+        lower = current_var < base
+        sign = "−" if lower else "+"
+        text = f"  (${base:,.0f} → ${current_var:,.0f}, Δ {sign}{abs(pct):.0f}%)"
+        return text, (_GRN if lower else _RED)
+
+    def _on_add_position_clicked(self) -> None:
+        """Pre-trade risk snapshot (#1): show current VaR / top contributor /
+        top-3 sectors, then let the user continue to the entry form or cancel."""
+        snap = ctk.CTkToplevel(self)
+        snap.title("Πριν προσθέσεις θέση")
+        snap.geometry("380x270")
+        snap.resizable(False, False)
+        snap.transient(self.winfo_toplevel())
+
+        body = ctk.CTkFrame(snap, fg_color=_BG1)
+        body.pack(fill="both", expand=True, padx=12, pady=12)
+        ctk.CTkLabel(
+            body, text="Τρέχον ρίσκο χαρτοφυλακίου", font=_FONT_H, text_color=_T1
+        ).pack(anchor="w", pady=(0, 8))
+
+        report = self._full_report
+        if report is None:
+            ctk.CTkLabel(
+                body, text="Δεν υπάρχουν δεδομένα — κάνε Refresh για snapshot.",
+                font=_FONT_N, text_color=_T3, wraplength=340, justify="left",
+            ).pack(anchor="w", pady=4)
+        else:
+            ctk.CTkLabel(
+                body, text=f"VaR 95% (1d):  ${report.var_95_1day:,.0f}",
+                font=_FONT_B, text_color=_T1,
+            ).pack(anchor="w", pady=2)
+            if report.risk_contributions:
+                tkr, pct = max(report.risk_contributions.items(), key=lambda x: x[1])
+                ctk.CTkLabel(
+                    body, text=f"Top risk contributor:  {tkr}  ({pct:.1f}%)",
+                    font=_FONT_N, text_color=_T2,
+                ).pack(anchor="w", pady=2)
+            if report.sector_weights:
+                top3 = sorted(report.sector_weights.items(), key=lambda x: -x[1])[:3]
+                txt = "   ·   ".join(f"{s} {w:.0f}%" for s, w in top3)
+                ctk.CTkLabel(
+                    body, text=f"Top sectors:  {txt}", font=_FONT_SM, text_color=_T2,
+                    wraplength=340, justify="left",
+                ).pack(anchor="w", pady=2)
+
+        btns = ctk.CTkFrame(body, fg_color="transparent")
+        btns.pack(side="bottom", fill="x", pady=(12, 0))
+        ctk.CTkButton(
+            btns, text="Ακύρωση", command=snap.destroy,
+            fg_color=_BG3, hover_color="#cccccc", text_color=_T2,
+            font=_FONT_B, corner_radius=5,
+        ).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(
+            btns, text="Συνέχεια",
+            command=lambda: (snap.destroy(), self._open_trade_form()),
+            fg_color=_GRN, hover_color="#2e7d32", text_color="#ffffff",
+            font=_FONT_B, corner_radius=5,
+        ).pack(side="right")
+        snap.focus()
+
+    def _note_pending_add(self, ticker: str) -> None:
+        """Snapshot pre-add portfolio risk so the post-add refresh can render a
+        before/after panel (#2). Baseline is the full-portfolio report."""
+        base = self._full_report
+        self._pending_add = {
+            "ticker": ticker,
+            "before_var": base.var_95_1day if base else None,
+            "before_sectors": set(base.sector_weights) if base else set(),
+        }
+
+    def _show_add_comparison(self, report: RiskReport) -> None:
+        """Render the inline before/after panel after a position was added (#2).
+        Auto-dismisses after 10s or on ✕. `report` is the fresh full report."""
+        ctx, self._pending_add = self._pending_add, None
+        if ctx is None:
+            return
+        self._close_add_comparison()
+
+        before = ctx["before_var"]
+        parts = [f"Νέα θέση: {ctx['ticker']}"]
+        if before is not None:
+            parts.append(f"VaR: ${before:,.0f} → ${report.var_95_1day:,.0f}")
+        else:
+            parts.append(f"VaR: ${report.var_95_1day:,.0f}")
+        new_sectors = set(report.sector_weights) - ctx["before_sectors"]
+        if new_sectors:
+            parts.append("Sector: +" + ", ".join(sorted(new_sectors)))
+
+        panel = ctk.CTkFrame(self._cmp_host, fg_color=_AMBER_BG, corner_radius=6)
+        panel.pack(fill="x", padx=8, pady=(0, 4))
+        ctk.CTkLabel(
+            panel, text="   |   ".join(parts), font=_FONT_B, text_color=_T1, anchor="w"
+        ).pack(side="left", padx=12, pady=6)
+        ctk.CTkButton(
+            panel, text="✕", width=24, height=24,
+            fg_color="transparent", hover_color="#e6d49a", text_color=_T2,
+            font=_FONT_B, command=self._close_add_comparison,
+        ).pack(side="right", padx=(0, 8), pady=4)
+        self._cmp_panel = panel
+        self._cmp_after_id = self.after(10_000, self._close_add_comparison)
+
+    def _close_add_comparison(self) -> None:
+        """Tear down the before/after panel and cancel its auto-dismiss timer."""
+        if self._cmp_after_id is not None:
+            self.after_cancel(self._cmp_after_id)
+            self._cmp_after_id = None
+        if self._cmp_panel is not None:
+            self._cmp_panel.destroy()
+            self._cmp_panel = None
+
     def _open_trade_form(self) -> None:
         form = _TradeEntryToplevel(self)
         form.focus()
@@ -1407,4 +1919,10 @@ class _TradeEntryToplevel(ctk.CTkToplevel):
 
         if isinstance(self._parent._connector, YFinanceConnector):
             self._parent._connector.save_position(data)
-        self.destroy()
+            self.destroy()
+            # Snapshot pre-add risk, then pull a fresh portfolio. The post-refresh
+            # before/after panel (#2) fires from _apply_report.
+            self._parent._note_pending_add(ticker)
+            self._parent._on_refresh()
+        else:
+            self.destroy()

@@ -75,7 +75,6 @@ class QuantBotApp(ctk.CTk, UIBuilderMixin, BotEngineMixin, ChartingMixin):
         self._scanner_running       = False
 
         self._loop_after_id = None
-        self._exec_engine   = None   # set by LiveTradingApp when trading is enabled
 
         self._r_analytics = r_analytics_bridge.load_r_analytics()
 
@@ -378,6 +377,5 @@ class QuantBotApp(ctk.CTk, UIBuilderMixin, BotEngineMixin, ChartingMixin):
 
 if __name__ == "__main__":
     ctk.set_appearance_mode("light")
-    from live_trading_app import LiveTradingApp
-    app = LiveTradingApp()
+    app = QuantBotApp()
     app.mainloop()

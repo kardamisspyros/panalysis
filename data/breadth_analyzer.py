@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 from io import StringIO
+from typing import Optional
 
 import pandas as pd
 import requests
@@ -472,6 +473,8 @@ def calc_relative_strength(
     symbol_b: str,
     start: str,
     end: str,
+    ma_period: int = 42,
+    interval: str = "1d",
 ) -> pd.DataFrame:
     """
     Download two symbols via yfinance and compute their price ratio.
@@ -486,11 +489,15 @@ def calc_relative_strength(
         Start date string, e.g. "2015-01-01".
     end : str
         End date string, e.g. "2024-12-31".
+    ma_period : int, optional
+        Period for the SMA applied to RS_Ratio (default 42).
+    interval : str, optional
+        yfinance interval string: "1d", "1wk", or "1mo" (default "1d").
 
     Returns
     -------
     pd.DataFrame
-        Columns: Close_A, Close_B, RS_Ratio (= Close_A / Close_B).
+        Columns: Close_A, Close_B, RS_Ratio, RS_MA.
 
     Raises
     ------
@@ -499,7 +506,7 @@ def calc_relative_strength(
     """
     try:
         raw_a = yf.download(symbol_a, start=start, end=end,
-                            progress=False, auto_adjust=True)
+                            interval=interval, progress=False, auto_adjust=True)
     except Exception as exc:
         raise ValueError(
             f"Failed to download '{symbol_a}' from yfinance: {exc}"
@@ -507,7 +514,7 @@ def calc_relative_strength(
 
     try:
         raw_b = yf.download(symbol_b, start=start, end=end,
-                            progress=False, auto_adjust=True)
+                            interval=interval, progress=False, auto_adjust=True)
     except Exception as exc:
         raise ValueError(
             f"Failed to download '{symbol_b}' from yfinance: {exc}"
@@ -529,7 +536,109 @@ def calc_relative_strength(
 
     df = pd.concat([close_a, close_b], axis=1, join="inner").dropna()
     df["RS_Ratio"] = df["Close_A"] / df["Close_B"]
+    df["RS_MA"]    = df["RS_Ratio"].rolling(window=max(1, ma_period)).mean()
     return df
+
+
+def calc_sector_rs_scan(
+    etfs: list,
+    benchmark: str,
+    start: str,
+    end: str,
+    ma_period: int = 42,
+    interval: str = "1d",
+    sector_labels: Optional[dict] = None,
+) -> list:
+    """
+    For each ETF in *etfs*, compute RS_Ratio = ETF/Benchmark and its
+    SMA(*ma_period*). Returns how many consecutive bars each ETF has been
+    above (bullish) or below (bearish) that MA, sorted bullish-first.
+
+    Parameters
+    ----------
+    etfs : list[str]
+        Tickers to scan, e.g. ["XLK", "XLF", "XLE"].
+    benchmark : str
+        Denominator ticker, e.g. "SPY".
+    start, end : str
+        ISO date strings for the download range.
+    ma_period : int
+        SMA window applied to the ratio (default 42).
+    interval : str
+        yfinance interval: "1d", "1wk", or "1mo" (default "1d").
+    sector_labels : dict[str, str], optional
+        Mapping of ETF ticker → sector name for display purposes.
+
+    Returns
+    -------
+    list[dict]
+        Each dict: ticker, sector, above (bool), streak (int),
+        rs_ratio (float), rs_ma (float).
+        Ordered: bullish (above, streak desc) then bearish (streak desc).
+    """
+    if sector_labels is None:
+        sector_labels = {}
+
+    try:
+        raw_bench = yf.download(benchmark, start=start, end=end,
+                                interval=interval, progress=False,
+                                auto_adjust=True)
+        if raw_bench.empty:
+            return []
+        bench_close = raw_bench["Close"].squeeze()
+    except Exception:
+        return []
+
+    results: list = []
+    for ticker in etfs:
+        try:
+            raw = yf.download(ticker, start=start, end=end,
+                              interval=interval, progress=False,
+                              auto_adjust=True)
+            if raw.empty:
+                continue
+            etf_close = raw["Close"].squeeze()
+            combined  = pd.concat(
+                [etf_close.rename("ETF"), bench_close.rename("Bench")],
+                axis=1, join="inner",
+            ).dropna()
+            if len(combined) < 2:
+                continue
+            ratio      = combined["ETF"] / combined["Bench"]
+            # min_periods: use all available bars if fewer than ma_period exist
+            _min_p = min(ma_period, len(combined))
+            ma     = ratio.rolling(window=ma_period, min_periods=_min_p).mean()
+            last_ratio = float(ratio.iloc[-1])
+            last_ma    = float(ma.iloc[-1])
+            if pd.isna(last_ratio) or pd.isna(last_ma):
+                continue
+            above  = last_ratio > last_ma
+            streak = 0
+            for i in range(len(ratio) - 1, -1, -1):
+                r = ratio.iloc[i]
+                m = ma.iloc[i]
+                if pd.isna(r) or pd.isna(m):
+                    break
+                if (r > m) == above:
+                    streak += 1
+                else:
+                    break
+            results.append({
+                "ticker":   ticker,
+                "sector":   sector_labels.get(ticker.upper(), ""),
+                "above":    above,
+                "streak":   streak,
+                "rs_ratio": last_ratio,
+                "rs_ma":    last_ma,
+            })
+        except Exception:
+            continue
+
+    bullish = sorted([r for r in results if r["above"]],
+                     key=lambda x: x["streak"], reverse=True)
+    bearish = sorted([r for r in results if not r["above"]],
+                     key=lambda x: x["streak"], reverse=True)
+    return bullish + bearish
 
 
 def get_latest_snapshot(df: pd.DataFrame) -> dict:

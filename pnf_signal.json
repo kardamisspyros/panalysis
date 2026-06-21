@@ -1,7 +1,7 @@
 {
-  "symbol": "GC=F",
-  "interval": "5",
-  "timestamp": "2026-06-18T16:28:34",
+  "symbol": "DX-Y.NYB",
+  "interval": "D",
+  "timestamp": "2026-06-20T14:07:17",
   "direction": "BULL",
   "active_patterns": [
     "Ascending Triple Top",
@@ -10,19 +10,15 @@
     "Bearish Support Line Break",
     "Bearish Triangle Breakdown",
     "Bullish Buy with Rising Bottom",
-    "Bullish Resistance Line Break",
-    "Bullish Support Line Break",
-    "Bullish Triangle Breakout",
     "Descending Triple Bottom",
     "Simple Bearish Sell",
     "Simple Bullish Buy",
     "Spread Triple Bottom",
-    "Spread Triple Top",
     "Triple Bottom Breakdown",
     "Triple Top Breakout"
   ],
-  "box_size": 5.0,
-  "active_col": 96,
-  "last_price": 4280.60009765625,
+  "box_size": 1.0,
+  "active_col": 40,
+  "last_price": 100.8489990234375,
   "valid": true
 }

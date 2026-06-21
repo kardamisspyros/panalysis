@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from analytics.iv_engine import load_iv_snapshots, save_iv_snapshot
 from analytics.risk_engine import MarketHistoryCache
 
 logger = logging.getLogger("QuantBot.VolatilityEngine")
@@ -110,6 +111,13 @@ class VolatilityEngine:
 
         hv_rank, hv_percentile = self._rank_percentile(hv_series[_RANK_WINDOW])
 
+        # Persist today's IV/HV reading and pull the accumulated daily history so
+        # Panel 3 (IV Snapshots) can plot the time series. Side-effecting local
+        # SQLite I/O via iv_engine — runs on the Refresh worker thread, once per
+        # Refresh (compute() is not called on position toggles).
+        save_iv_snapshot(ticker, current_iv, current_hv)
+        snapshots = load_iv_snapshots(ticker)
+
         return VolMetrics(
             ticker=ticker,
             price=price,
@@ -118,7 +126,7 @@ class VolatilityEngine:
             current_iv=current_iv,
             hv_rank=hv_rank,
             hv_percentile=hv_percentile,
-            snapshots=pd.DataFrame(),   # daily-snapshot history not wired in v1
+            snapshots=snapshots,
         )
 
     def _rank_percentile(
